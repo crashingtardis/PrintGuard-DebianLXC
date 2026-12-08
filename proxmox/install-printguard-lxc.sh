@@ -120,7 +120,11 @@ fi
 log_ok "uv $(uv --version) ready."
 
 # 6. Install MediaMTX binary
-MEDIAMTX_VERSION="1.18.2"
+# Must stay at least as new as the MediaMTX PrintGuard bundles in its Dockerfile:
+# the shipped mediamtx.yml uses fields older releases reject (3.1.x sets `moq:`,
+# which <=1.18.2 refuses with 'json: unknown field "moq"'). Prefer the Dockerfile pin.
+MEDIAMTX_VERSION="$(sed -n 's|^FROM bluenviron/mediamtx:\([0-9.]*\).*|\1|p' /opt/printguard/Dockerfile 2>/dev/null | head -1)"
+MEDIAMTX_VERSION="${MEDIAMTX_VERSION:-1.22.1}"
 if [ ! -x /usr/local/bin/mediamtx ]; then
     log_info "Installing MediaMTX v${MEDIAMTX_VERSION}..."
     TMP_MTX=$(mktemp -d)
@@ -145,8 +149,17 @@ fi
 cd "${INSTALL_DIR}"
 
 # 8. Setup Python virtual environment
+# Do NOT use the system python3.12: Ubuntu 24.04 freezes it at 3.12.3 (apt only ever
+# offers 3.12.3-1ubuntu0.x), while PrintGuard >=3.1 requires >=3.12.4. Let uv supply a
+# matching CPython; stay on the 3.12 line because the onnxruntime-migraphx wheel is cp312.
 log_info "Setting up Python virtual environment with uv..."
-uv venv --seed --python python3.12 "${INSTALL_DIR}/.venv"
+PYMIN="$(grep -oE '[0-9]+\.[0-9]+' "${INSTALL_DIR}/.python-version" 2>/dev/null | head -1)"
+PYMIN="${PYMIN:-3.12}"
+PYFULL="$(uv python list "${PYMIN}" 2>/dev/null | grep -m1 -oE "cpython-${PYMIN}\.[0-9]+-linux" | sed -E 's/cpython-//; s/-linux//')"
+PYFULL="${PYFULL:-${PYMIN}}"
+log_info "Repo wants python $(cat "${INSTALL_DIR}/.python-version" 2>/dev/null), using uv-managed CPython ${PYFULL}"
+uv python install "${PYFULL}"
+uv venv --seed --python "${PYFULL}" "${INSTALL_DIR}/.venv"
 
 # 9. Install onnxruntime-migraphx wheel from AMD ROCm repository
 log_info "Installing onnxruntime-migraphx for ROCm 7.2.4..."
@@ -169,25 +182,30 @@ if [ -f "${INSTALL_DIR}/pyproject.toml" ]; then
     VIRTUAL_ENV="${INSTALL_DIR}/.venv" uv pip install \
         "ai-edge-litert>=2.1.5" \
         "aiomqtt>=2.5.1" \
-        "av>=14.0" \
+        "av>=18.0" \
+        "cachetools>=7.1.4" \
         "coloredlogs" \
         "fastapi>=0.136.3" \
-        "fastmcp>=3.4.2" \
+        "fastmcp>=3.4.10" \
+        "httpcore>=1.0" \
         "httpx>=0.28" \
+        "idna>=3.7" \
         "ml-dtypes>=0.5.1" \
         "numpy>=2.1,<2.2" \
         "packaging>=24.0" \
         "paho-mqtt>=2.1" \
         "flatbuffers" \
-        "pillow>=10" \
+        "pillow>=13.0.0" \
         "protobuf" \
-        "pycentauri>=0.7.0" \
+        "pycentauri>=0.9.1" \
+        "pydantic>=2.0" \
         "pydantic-settings>=2.14.2" \
         "pyprusalink>=3.0" \
         "starlette>=1.3.1" \
         "sympy" \
         "uvicorn[standard]>=0.49.0" \
-        "wasmtime>=47.0"
+        "wasmtime>=47.0" \
+        "websockets>=14.0"
 fi
 
 # 11. Build Web Dashboard
@@ -250,9 +268,6 @@ EOF
 
 systemctl daemon-reload
 systemctl enable printguard.service
-if [ -f "${INSTALL_DIR}/proxmox/PRINTGUARD_LXC_HANDOFF.md" ]; then
-    cp "${INSTALL_DIR}/proxmox/PRINTGUARD_LXC_HANDOFF.md" /root/PRINTGUARD_LXC_HANDOFF.md
-fi
 
 echo -e "${GREEN}====================================================${NC}"
 echo -e "${GREEN}PrintGuard installation complete!${NC}"
