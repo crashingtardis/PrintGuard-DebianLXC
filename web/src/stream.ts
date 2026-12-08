@@ -2,6 +2,7 @@ import Hls from "hls.js";
 import { cameraApi } from "./media";
 import { readStored, writeStored } from "./storage";
 import type { Camera } from "./types";
+import { hubSocketUrl } from "./ws";
 
 const RECORDER_MIMES = [
   "video/mp4;codecs=avc1",
@@ -12,13 +13,19 @@ const RECORDER_MIMES = [
 
 const PUBLISH_RECONNECT_MS = 2000;
 const PUBLISHERS_KEY = "pg-publishers";
+const PUBLISHED_ELSEWHERE = "another tab on this device is already publishing this camera";
 const LIVE_RESYNC_S = 2;
 const HLS_RETRY_MS = 3000;
 
 export const published = new Map<string, () => void>();
 
 function loadPublishers(): Record<string, string> {
-  return JSON.parse(readStored(PUBLISHERS_KEY) || "{}");
+  try {
+    const parsed = JSON.parse(readStored(PUBLISHERS_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function persistPublisher(path: string, deviceId: string): void {
@@ -31,8 +38,16 @@ function forgetPublisher(path: string): void {
   writeStored(PUBLISHERS_KEY, JSON.stringify(all));
 }
 
+function holdPublisherLock(path: string): Promise<(() => void) | null> {
+  return new Promise((held) => {
+    void navigator.locks.request(`pg-publish-${path}`, { ifAvailable: true }, (lock) =>
+      lock ? new Promise<void>((release) => held(release)) : held(null),
+    );
+  });
+}
+
 export function hlsUrl(path: string): string {
-  return `/hls/${path}/index.m3u8`;
+  return `hls/${encodeURIComponent(path)}/index.m3u8`;
 }
 
 export function playHls(video: HTMLVideoElement, url: string, onRefused?: () => void): () => void {
@@ -91,10 +106,18 @@ export async function publishStream(
 ): Promise<{ stop: () => void; hlsPlayable: boolean }> {
   const mime = RECORDER_MIMES.find((m) => MediaRecorder.isTypeSupported(m));
   if (!mime) throw new Error("this browser cannot record video");
-  const stream = await cameraApi().getUserMedia({
-    video: { deviceId: { exact: deviceId }, frameRate: { ideal: 30, max: 30 } },
-    audio: false,
-  });
+  const devices = cameraApi();
+  const release = await holdPublisherLock(path);
+  if (!release) throw new Error(PUBLISHED_ELSEWHERE);
+  const stream = await devices
+    .getUserMedia({
+      video: { deviceId: { exact: deviceId }, frameRate: { ideal: 30, max: 30 } },
+      audio: false,
+    })
+    .catch((refusal: Error) => {
+      release();
+      throw refusal;
+    });
   persistPublisher(path, deviceId);
 
   let stopped = false;
@@ -109,7 +132,7 @@ export async function publishStream(
   };
 
   const connect = () => {
-    const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/publish/${path}`);
+    const sock = new WebSocket(hubSocketUrl(`api/publish/${encodeURIComponent(path)}`));
     socket = sock;
     sock.onopen = () => {
       const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_000_000 });
@@ -136,7 +159,7 @@ export async function publishStream(
     stream.getTracks().forEach((t) => t.stop());
     socket?.close();
     published.delete(path);
-    forgetPublisher(path);
+    release();
   };
   published.set(path, stop);
   stream.getVideoTracks()[0].addEventListener("ended", () => {
@@ -155,7 +178,9 @@ export async function resumePublishers(cameras: Camera[], onDown?: (reason: stri
   const want = loadPublishers();
   for (const camera of cameras) {
     const path = camera.source.path;
-    if (!path || !(path in want) || published.has(path)) continue;
-    await publishStream(path, want[path], onDown).catch(() => undefined);
+    if (!path || !Object.hasOwn(want, path) || published.has(path)) continue;
+    await publishStream(path, want[path], onDown).catch((failure: Error) => {
+      if (failure.message !== PUBLISHED_ELSEWHERE) onDown?.(failure.message);
+    });
   }
 }

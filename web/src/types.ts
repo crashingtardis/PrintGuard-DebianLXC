@@ -1,3 +1,5 @@
+import type { ModelId } from "./models";
+
 export interface Crop {
   x: number;
   y: number;
@@ -15,9 +17,8 @@ export interface CameraSource {
 }
 
 export interface InferenceResult {
-  prediction: string;
-  distances: Record<string, number>;
-  margin: number;
+  prediction: "success" | "failure";
+  defect_score: number;
 }
 
 export interface Camera {
@@ -39,6 +40,7 @@ export interface Camera {
   in_use: boolean;
   online: boolean;
   standby: boolean;
+  reason?: string | null;
   last_result: InferenceResult | null;
 }
 
@@ -54,6 +56,7 @@ export interface DeviceState {
   remaining_s: number | null;
   nozzle: Heater | null;
   bed: Heater | null;
+  outcome: "finished" | "cancelled" | "error" | null;
 }
 
 export interface PreheatPreset {
@@ -66,7 +69,9 @@ export interface Printer {
   id: string;
   name: string;
   provider: string;
+  model: string;
   config: Record<string, string>;
+  secrets_set?: string[];
   device_state?: DeviceState | null;
   online: boolean;
 }
@@ -105,12 +110,15 @@ export interface Monitor {
   camera_id: string;
   printer_id: string;
   enabled: boolean;
+  override: boolean | null;
   threshold: number;
   consecutive: number;
   notify: boolean;
   on_defect: "none" | "pause" | "cancel";
   cooldown_s: number;
+  pause_on_camera_loss: boolean;
   alert?: Alert | null;
+  detecting?: boolean;
   watching?: boolean;
   result?: ScorePoint | null;
 }
@@ -122,6 +130,7 @@ export interface HistoryBucket {
   min: number;
   max: number;
   defects: number;
+  watched: number;
 }
 
 export interface Snapshot {
@@ -131,10 +140,26 @@ export interface Snapshot {
   action: string;
 }
 
+export interface ContextFrame {
+  index: number;
+  ts: number;
+}
+
 export interface ReviewFrame extends Omit<Snapshot, "action"> {
   action?: string;
-  kind: "alert" | "near" | "spaced";
+  context?: ContextFrame[];
+  kind: "alert" | "streak" | "spike" | "near" | "spaced" | "added";
+  label?: "good" | "failure";
+  alert?: string;
+  streak?: number;
+  consecutive?: number;
   size: number;
+}
+
+export interface RecordingSummary {
+  frames: number;
+  bytes: number;
+  expires: number | null;
 }
 
 export interface ReviewSummary {
@@ -142,9 +167,11 @@ export interface ReviewSummary {
   monitor_id: string;
   started: number;
   ended: number | null;
-  status: "running" | "ready" | "dismissed" | "queued" | "sent";
+  status: "running" | "ready" | "dismissed" | "skipped" | "queued" | "sent";
   frames: number;
+  bytes: number;
   alerts: number;
+  recording: RecordingSummary | null;
   chosen: number;
   sent: number;
   code: string | null;
@@ -153,6 +180,7 @@ export interface ReviewSummary {
 
 export interface Review extends Omit<ReviewSummary, "frames"> {
   frames: ReviewFrame[];
+  timeline: [number, number][];
 }
 
 export interface HistoryAlert {
@@ -193,6 +221,8 @@ export interface SchemaProperty {
   default?: string;
 }
 
+export type AdapterConfig = Record<string, string | null>;
+
 export interface AdapterMeta {
   id: string;
   label: string;
@@ -214,7 +244,7 @@ export interface MqttConfig {
   host?: string;
   port?: number;
   username?: string;
-  password?: string;
+  password?: string | null;
   tls?: boolean;
   base_topic?: string;
   discovery_prefix?: string;
@@ -256,7 +286,6 @@ export interface LayoutSection {
 
 export interface Layout {
   monitors: LayoutSection;
-  cameras: LayoutSection;
 }
 
 export interface Permission {
@@ -318,6 +347,8 @@ export interface CatalogueEntry {
   path?: string;
   ref: string;
   version?: string;
+  min_printguard?: string;
+  supported?: boolean;
   permissions?: string[];
   surfaces?: string[];
   platforms?: string[];
@@ -340,6 +371,12 @@ export interface PluginNode {
   arg?: unknown;
   options?: { value: string; label: string }[];
   children?: PluginNode[];
+  title?: string;
+  description?: string;
+  image?: string;
+  icon?: string;
+  disabled?: boolean;
+  actions?: PluginNode[];
 }
 
 export interface PluginTone {
@@ -351,6 +388,7 @@ export interface PluginTone {
 
 export interface PluginEffect {
   image?: string;
+  tree?: unknown;
   action?: string;
   kind: string;
   cmd?: Record<string, unknown>;
@@ -382,32 +420,41 @@ export interface UpdateInfo {
   download: string | null;
   checked_at: number;
   releases_url: string;
+  ready: string | null;
 }
 
 export interface EngineState {
   host: string;
   version: string;
   update: UpdateInfo | null;
+  installs_updates: boolean;
   cameras: Camera[];
   printers: Printer[];
   prints: PrintFile[];
   reviews: ReviewSummary[];
   feedback_hub: string | null;
+  startup_warnings?: string[];
   monitors: Monitor[];
   settings: {
     notifiers: Record<string, Record<string, string>>;
     update_check: boolean;
+    auto_update: boolean;
+    skipped_version: string;
+    whats_new_seen: string;
     mqtt?: MqttConfig;
     theme: string;
     themes: CustomTheme[];
     glass: Glass;
     layout?: Layout;
+    model: ModelId;
     inference_runtime: "auto" | "litert" | "onnx";
     catalogue_url: string;
     fault_grace_s: number;
     preheat: PreheatPreset[];
     feedback: "ask" | "off";
+    recording_days: 0 | 3 | 7 | 14;
   };
+  secrets_set?: { notifiers: Record<string, string[]>; mqtt: string[] };
   tokens: ApiToken[];
   stats: EngineStats;
   integrations: AdapterMeta[];
@@ -428,5 +475,4 @@ export interface ScorePoint {
 
 export interface EngineLink {
   send(cmd: Record<string, unknown>): boolean;
-  close(): void;
 }

@@ -15,14 +15,16 @@ from __future__ import annotations
 import asyncio
 import socket
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 import pycentauri
 from pycentauri.cc2 import CONTROL_TIMEOUT_S
+from pycentauri.client import PrinterError
 
-from .base import DeviceAction, DeviceState, DeviceStatus, Heater, HttpFn, IntegrationAdapter
+from .base import DeviceAction, DeviceState, DeviceStatus, Heater, HttpFn, IntegrationAdapter, PrintOutcome
 from .klipper import KlipperAdapter
 
 _CENTAURI = "centauri"
@@ -31,6 +33,8 @@ _PRINTING = {1, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29}
 _PAUSED = {5, 6}
 _IDLE = {0, 7, 8, 9}
 _ERROR = {14}
+_OUTCOMES = {8: PrintOutcome.CANCELLED, 9: PrintOutcome.FINISHED}
+"""The SDCP print statuses that say how a job ended, stopped and complete."""
 _CC2_JOB_STATES = {1, 2}
 """The Centauri Carbon 2 machine states that say whether a job is running: idle and printing.
 
@@ -44,6 +48,8 @@ _ACTIONS = {
     DeviceAction.CANCEL: "stop",
 }
 _FRESH_STATUS_TIMEOUT_S = 10.0
+_MQTT_STOPPERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="elegoo-mqtt")
+"""Where a Centauri Carbon 2's MQTT client is stopped. Stopping joins its network thread, which a printer that is switched off keeps in a blocking reconnect for seconds."""
 
 
 class ElegooAdapter(IntegrationAdapter):
@@ -88,17 +94,20 @@ class ElegooAdapter(IntegrationAdapter):
 
     def __init__(self) -> None:
         self._moonraker = KlipperAdapter()
-        self._connections: dict[tuple[str, str], Any] = {}
-        self._connection_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._connections: dict[tuple[str, str, str], Any] = {}
+        self._connection_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._mainboard_ids: dict[str, str] = {}
-        self._polled: dict[tuple[str, str], Any] = {}
+        self._polled: dict[tuple[str, str, str], Any] = {}
+        self._abandoned: set[asyncio.Task[None]] = set()
 
     async def fetch_state(self, http: HttpFn, config: dict[str, Any]) -> DeviceState:
         """Reads and normalises the active print state.
 
         A Centauri Carbon 2 that is starting up, moving filament, levelling or
         calibrating outside a job says nothing about one, so those read as
-        unknown and the last answer stands.
+        unknown and the last answer stands. The time left is the job's total
+        seconds less the seconds it has run, which pycentauri fills in for
+        both Centauri Carbons.
 
         Raises:
             RuntimeError: If a Centauri printer has reported nothing since the
@@ -109,14 +118,15 @@ class ElegooAdapter(IntegrationAdapter):
         async with self._centauri(config) as printer:
             status = await self._fresh_status(self.connection_key(config), printer)
         cc2 = status.raw.get("_cc2") or {}
-        remaining = cc2.get("remaining_time_sec")
+        job = status.print_info
         return DeviceState(
             self._status(status.print_status, cc2.get("machine_status")),
             float(status.progress or 0.0),
             status.filename or None,
-            remaining_s=int(remaining) if remaining is not None else None,
+            remaining_s=max(0, int(job.total_ticks - (job.current_ticks or 0))) if job and job.total_ticks else None,
             nozzle=Heater.reported(status.temp_nozzle, status.temp_nozzle_target),
             bed=Heater.reported(status.temp_bed, status.temp_bed_target),
+            outcome=_OUTCOMES.get(status.print_status),
         )
 
     async def send(self, http: HttpFn, config: dict[str, Any], action: DeviceAction) -> None:
@@ -177,34 +187,58 @@ class ElegooAdapter(IntegrationAdapter):
             else list(self._connections.keys() | self._connection_locks.keys())
         )
         for key in keys:
-            async with self._connection_locks.setdefault(key, asyncio.Lock()):
-                printer = self._connections.pop(key, None)
-                self._polled.pop(key, None)
-                if printer is None:
-                    continue
-                mainboard_id = printer.mainboard_id
-                if mainboard_id:
-                    self._mainboard_ids[key[0]] = mainboard_id
-                await printer.close()
+            await self._drop(key)
         if config is None:
             self._connection_locks.clear()
+
+    async def _drop(self, key: tuple[str, str, str], only: Any = None) -> None:
+        """Closes a printer's connection.
+
+        Args:
+            key: The connection's key.
+            only: The connection the caller was using. One opened since then
+                is someone else's and is left alone.
+        """
+        async with self._connection_locks.setdefault(key, asyncio.Lock()):
+            if only is not None and self._connections.get(key) is not only:
+                return
+            printer = self._connections.pop(key, None)
+            self._polled.pop(key, None)
+            if printer is None:
+                return
+            mainboard_id = printer.mainboard_id
+            if mainboard_id:
+                self._mainboard_ids[key[0]] = mainboard_id
+            await _close(printer)
 
     @asynccontextmanager
     async def _centauri(self, config: dict[str, Any]) -> AsyncIterator[Any]:
         """Yields the printer's connection and closes it when a call on it fails.
 
         A target pycentauri refuses before sending anything is a ValueError,
-        which leaves the connection as it was.
+        and a command a Centauri Carbon 2 answers with an error code is a bare
+        PrinterError. Both say the connection works, and the poll shares it,
+        so it is left as it was. pycentauri raises a subclass for a command
+        that timed out.
         """
+        printer = await self._connect_centauri(config)
         try:
-            yield await self._connect_centauri(config)
+            yield printer
         except ValueError:
             raise
-        except Exception:
-            await self.close(config)
+        except Exception as exc:
+            if type(exc) is not PrinterError:
+                await self._drop(self.connection_key(config), printer)
             raise
 
     async def _connect_centauri(self, config: dict[str, Any]) -> Any:
+        """Returns the printer's connection, opening one when there is none or it has closed.
+
+        The mainboard id a discovery answers with is used before the one the
+        last connection had, which pycentauri would keep for a different
+        printer now at the address. The last one is for a printer discovery
+        does not reach, which gives none of its own while paused.
+        """
         key = self.connection_key(config)
         printer = self._connections.get(key)
         if printer is not None and not printer._closed:
@@ -213,17 +247,35 @@ class ElegooAdapter(IntegrationAdapter):
             printer = self._connections.get(key)
             if printer is not None and not printer._closed:
                 return printer
-            mainboard_id = self._mainboard_ids.get(key[0]) or await self._discover_mainboard_id(key[0])
-            printer = await pycentauri.connect_auto(
-                key[0],
-                access_code=key[1] or None,
-                enable_control=True,
-                mainboard_id=mainboard_id,
-            )
+            if printer is not None and printer.mainboard_id:
+                self._mainboard_ids[key[0]] = printer.mainboard_id
+            mainboard_id = await self._discover_mainboard_id(key[0]) or self._mainboard_ids.get(key[0])
+            printer = await self._open_centauri(key, mainboard_id)
             self._connections[key] = printer
             return printer
 
-    async def _fresh_status(self, key: tuple[str, str], printer: Any) -> Any:
+    async def _open_centauri(self, key: tuple[str, str, str], mainboard_id: str | None) -> Any:
+        """Connects, and closes the connection if the caller is cancelled while it opens.
+
+        pycentauri starts a Centauri Carbon 2's MQTT thread before the
+        handshake and cleans up after a failure but not after a cancellation,
+        so the connect runs to its own end and an abandoned one is closed.
+        """
+        opening = asyncio.ensure_future(pycentauri.connect_auto(key[0], access_code=key[1] or None, enable_control=True, mainboard_id=mainboard_id))
+        try:
+            return await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            opening.add_done_callback(self._close_abandoned)
+            raise
+
+    def _close_abandoned(self, opening: asyncio.Future[Any]) -> None:
+        if opening.cancelled() or opening.exception():
+            return
+        closing = asyncio.ensure_future(_close(opening.result()))
+        self._abandoned.add(closing)
+        closing.add_done_callback(self._abandoned.discard)
+
+    async def _fresh_status(self, key: tuple[str, str, str], printer: Any) -> Any:
         """Reads a status the printer reported since the last read.
 
         pycentauri answers a Centauri Carbon 1 with the last status it pushed
@@ -254,12 +306,12 @@ class ElegooAdapter(IntegrationAdapter):
         printers = await pycentauri.discover(timeout=1.0, retries=2)
         return next((printer.mainboard_id for printer in printers if printer.host in addresses and printer.mainboard_id), None)
 
-    def connection_key(self, config: dict[str, Any]) -> tuple[str, str]:
-        """A Centauri connection is one host under one access code."""
-        return str(config.get("host")), str(config.get("access_code") or "")
+    def connection_key(self, config: dict[str, Any]) -> tuple[str, str, str]:
+        """A connection is one host under one access code and family, so a test with the family switched is its own."""
+        return str(config.get("host")), str(config.get("access_code") or ""), str(config.get("family"))
 
     def _family(self, config: dict[str, Any]) -> str:
-        family = str(config["family"])
+        family = config.get("family")
         if family not in (_CENTAURI, _MOONRAKER):
             raise ValueError(f"unknown Elegoo printer family {family!r}")
         return family
@@ -282,6 +334,28 @@ class ElegooAdapter(IntegrationAdapter):
         if status in _ERROR:
             return DeviceStatus.ERROR
         return DeviceStatus.UNKNOWN
+
+
+async def _close(printer: Any) -> None:
+    """Closes a pycentauri connection without blocking the event loop.
+
+    ``CC2Printer.close()`` is a coroutine that stops its paho client with two
+    blocking calls, one of which joins the client's network thread. They run
+    here on a pool of their own first, so what the coroutine then repeats
+    returns at once.
+
+    Args:
+        printer: The connection, of either Centauri Carbon generation.
+    """
+    client = getattr(printer, "_mqtt", None)
+    if client is not None:
+        await asyncio.get_running_loop().run_in_executor(_MQTT_STOPPERS, _stop_mqtt, client)
+    await printer.close()
+
+
+def _stop_mqtt(client: Any) -> None:
+    client.disconnect()
+    client.loop_stop()
 
 
 def _require_ack(response: Any, command: str) -> None:

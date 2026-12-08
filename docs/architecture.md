@@ -6,12 +6,7 @@
 
 </div>
 
-PrintGuard is a monolith. One Python engine owns every decision, a hub server runs it, and
-the React dashboard, the REST API, the MCP server and the MQTT bridge are transports that only
-send it commands. The engine's own logic reaches hardware, the network and disk through one
-`Platform` protocol, so the tests run it against an in-memory fake. Adapters built on a
-vendor's client library are the exception, covered under
-[the platform contract](#the-platform-contract).
+PrintGuard is designed as a modular monolith. One Python engine makes every decision, a hub server hosts it, and the React dashboard, REST API, MCP server and Home Assistant MQTT bridge are thin transports that just send it commands. Everything the engine needs from hardware, the network or disk sits behind a single `Platform` contract so the test suite can simulate the whole engine in memory against a fake. The only exceptions are printer/notifier adapters that wrap a vendor client library (listed under [The platform contract](#the-platform-contract)).
 
 - [The shape of it](#the-shape-of-it)
 - [The platform contract](#the-platform-contract)
@@ -26,7 +21,6 @@ vendor's client library are the exception, covered under
 - [Logging](#logging)
 - [Configuration](#configuration)
 - [Repository layout](#repository-layout)
-- [The website](#the-website)
 
 ## The shape of it
 
@@ -36,8 +30,6 @@ flowchart LR
         ui["React UI<br/>WebSocket"]
         surface["REST API · MCP · MQTT bridge"]
     end
-
-    transports <-- "JSON commands / events" --> engine
 
     subgraph engine["printguard/engine"]
         registry["registries<br/>cameras · printers · prints · tokens · plugins"]
@@ -51,97 +43,93 @@ flowchart LR
         plugins["plugins (sourcing + permissions)"]
     end
 
+    transports <-- "JSON commands / events" --> engine
     engine -- "Platform protocol" --> server["server/platform.py<br/>LiteRT / ONNX Runtime · PyAV · httpx · QuickJS"]
 
     server --- mediamtx["MediaMTX<br/>RTSP / RTMP / WHEP / HLS"]
-    integrations --- printersvc["OctoPrint / Moonraker / Elegoo / PrusaLink / Bambu Lab"]
+    integrations --- printersvc["OctoPrint / Moonraker / Creality / Elegoo / FlashForge / PrusaLink / Bambu Lab / Ultimaker"]
     notifiers --- push["ntfy / Pushover / Telegram / Discord / native"]
 ```
 
 ### What the hub serves
 
-[`server/app.py`](../printguard/server/app.py) builds one FastAPI app on one port.
+[`server/app.py`](../printguard/server/app.py) serves everything from one FastAPI app on a single port:
 
-| Route | Serves |
+| Route | Purpose |
 |---|---|
-| `/api/ws` | The engine socket the dashboard speaks the protocol over |
-| `/api/publish/{path}` | A second WebSocket taking a browser's camera recording, which [`server/publish.py`](../printguard/server/publish.py) remuxes into MediaMTX over RTSP |
-| `/hls/{path}` | A proxy to MediaMTX's HLS, served as fMP4 segments (`hlsVariant: fmp4`, not the low-latency variant), which also wakes a sleeping camera source for the viewer. A request from another origin is refused and MediaMTX's CORS headers are dropped, so neither a page on another site nor a plugin page can pull a feed |
-| `/api/health` | `{ok, version}`, used by the image's health check |
-| `/api/prints`, `/api/prints/inspect`, `/api/prints/{id}/gcode`, `/api/prints/{id}/thumbnail` | The dashboard's print library upload, pre-upload inspection, gcode viewer and previews |
-| `/plugins/{id}/{path}` | A plugin's own routes, answered from its sandbox |
-| `/oauth/callback` | Where a provider sends the user back after a plugin's sign-in |
-| `/api/v1`, `/mcp` | The REST API and the MCP server |
-| `/` | The built dashboard from `STATIC_DIR` |
+| `/api/ws` | Engine WebSocket used by the dashboard |
+| `/api/publish/{path}` | WebSocket receiving browser camera streams, remuxed into MediaMTX over RTSP by [`server/publish.py`](../printguard/server/publish.py) |
+| `/hls/{path}` | Authenticated proxy to MediaMTX's HLS muxer (`hlsVariant: fmp4`, standard HLS rather than LL-HLS), waking idle cameras when a viewer connects. Enforces same-origin and strips MediaMTX CORS headers so external sites and plugin pages can't pull feeds |
+| `/api/health` | Uncached `{ok, version}` readiness check for Docker healthchecks |
+| `/api/prints`, `/api/prints/inspect`, `/api/prints/{id}/gcode`, `/api/prints/{id}/thumbnail` | Print library uploads, pre-upload inspection, G-code viewer and thumbnails |
+| `/plugins/{id}/{path}` | Custom routes handled by plugin workers |
+| `/oauth/callback` | OAuth redirect target for plugins |
+| `/api/v1`, `/mcp` | Scoped REST API and MCP server (also at `/mcp/`) |
+| `/` | Built React dashboard from `STATIC_DIR` |
 
-Every request is refused unless its host is an address, a local name or one listed in
-`PRINTGUARD_ORIGINS`. Both WebSockets and the two print `POST` routes also check the request's
-`Origin` against that host. See
-[host and origin checking](deployment.md#host-and-origin-checking).
+All routes enforce [host and origin checking](deployment.md#host-and-origin-checking): unlisted external hosts get `403`, and WebSockets, print `POST`s and `/hls` validate `Origin`.
 
 ## The platform contract
 
-[`engine/platform.py`](../printguard/engine/platform.py) defines everything the engine needs
-but does not do itself. [`server/platform.py`](../printguard/server/platform.py) implements it
-for the hub:
+[`engine/platform.py`](../printguard/engine/platform.py) declares every runtime service the engine depends on; [`server/platform.py`](../printguard/server/platform.py) implements it on the hub:
 
-| Member | On the hub |
+| Member | Hub implementation |
 |---|---|
-| `host` | Which deployment this is: `macos`, `windows`, or `docker` plus the image variant |
-| `workers` | How many inferences run at once, measured when the runtime loads |
-| `inference_device` | The name of the device the selected runtime runs on, shown in the dashboard |
-| `version` | The installed package version |
-| `update_repo`, `update_asset` | The GitHub repository whose releases are checked, and the installer the desktop app updates with |
-| `plugin_runtime` | A `PluginRuntime`, or `None` with `PRINTGUARD_PLUGINS=off` |
-| `files` | A `FileStore` |
-| `configure(settings)` | Selects LiteRT, ONNX Runtime or the faster local benchmark, and measures its worker count |
-| `take_notices()` | What the hub has worked around since the last call, as `Notice` records: an accelerator passed over for the CPU, and a camera whose live view cannot publish or has come back. The hub meets these on its own threads, so the engine collects them on its ticker and raises each as a `warning` |
-| `infer(rgb)` | `vision.preprocess`, the selected LiteRT or ONNX Runtime model, then `vision.classify` |
-| `discover_cameras()` | V4L2, AVFoundation or DirectShow capture devices, plus the MediaMTX path list |
-| `open_camera(id, source)` | A `FrameSource`. MediaMTX pulls every URL that is not plain HTTP, so RTSP, RTMP and WHEP, and PyAV reads HTTP MJPEG and capture devices directly. A `path` source reads a stream already on MediaMTX, and a `bambu` source the A1 and P1 chamber camera |
-| `release_camera(id, source)` | Closes the source and removes its MediaMTX pull path. A reader that is stuck inside a device read cannot be stopped, so `open_camera` refuses to start another for that camera while it lasts |
-| `http(...)` | httpx. A redirect that would replay the request under another method, such as a POST answered with 301 or 302, raises. So does a body over `max_bytes`, which a plugin's request, a plugin install, the catalogue and the update check pass, counted as it is decompressed, and an answer to one of those in any encoding but gzip |
-| `open_socket(url, arrived)` | A `websockets` client connection held for a plugin, which refuses a redirect |
-| `encode_jpeg(rgb)` / `decode_jpeg(data)` | PyAV |
-| `load_state()` / `save_state(state)` | `data/state.json`, written atomically and readable only by its owner |
+| `host` | Platform string (`macos`, `windows`, or `docker` + image variant) |
+| `workers` | Concurrent inference worker count measured at model load |
+| `inference_device` | Human-readable compute label displayed in the UI |
+| `inference_runtime` | The runtime the model actually runs on (`onnx` or `litert`), which `auto` leaves to `configure`. Kept beside every review frame |
+| `version` | Installed package version from `pyproject.toml` |
+| `update_repo`, `update_asset` | GitHub repo and platform desktop installer asset name |
+| `updater` | The desktop app's Velopack `Updater` (`download()`, `install()`), or `None` in the container and in a copy run from source, a disk image or PyInstaller's `dist/` before vpk packs it |
+| `plugin_runtime` | `PluginRuntime` instance, or `None` when `PRINTGUARD_PLUGINS=off` |
+| `secrets` | Deployment-level secrets outside `state.json` (like `MEDIAMTX_API` credentials) to scrub from logs and reports |
+| `files` | `FileStore` implementation |
+| `configure(settings)` | Loads `settings.model` on LiteRT, ONNX Runtime or whichever benchmarks faster, measuring worker concurrency. Previous runtimes close cleanly once in-flight frames (including `/classify`) finish |
+| `take_notices()` | Drains `Notice` events raised by background hub threads (e.g. skipped GPU accelerator, unavailable/recovered live view). Polled by the engine ticker as `warning` events and read at boot into `startup_warnings` |
+| `infer(rgb)` | Runs `vision.preprocess`, executes the active runtime, and returns `vision.classify` |
+| `discover_cameras()` | Enumerates V4L2/AVFoundation/DirectShow devices plus pushed MediaMTX paths |
+| `open_camera(id, source)` | Returns a `FrameSource` once a first frame arrives (up to `OPEN_WAIT_S` = 25 s). RTSP/RTMP/WHEP pull through MediaMTX; HTTP MJPEG and local devices open via PyAV; `path` reads MediaMTX directly; `bambu` reads A1/P1 port-6000 streams. Unplayable non-video returns `no decoder for this stream`, MediaMTX rejections return `PrintGuard can't use that address`, and errors scrub credentials |
+| `release_camera(id, source)` | Closes the reader and deletes its MediaMTX pull path (if a capture thread is blocked inside a device syscall, `open_camera` refuses to double-open until it exits) |
+| `http(...)` | `httpx` wrapper. Printer/notifier calls reject redirects (naming the target); plugin calls return 3xx as-is; other calls follow redirects unless they would change method (e.g. POST -> 301/302). Enforces decompressed `max_bytes` and gzip-only encoding for plugin/catalogue/update requests. `public_only` resolves DNS once, blocks private/local IPs and connects directly via [`server/public_network.py`](../printguard/server/public_network.py) |
+| `open_socket(url, arrived, public_only)` | Opens a managed `websockets` client for plugins (no redirects, enforces `public_only`, sends `X-PrintGuard-Plugin` header blocked by `PluginGuard` middleware in `server/app.py`) |
+| `encode_jpeg(rgb)` / `decode_jpeg(data)` | PyAV JPEG/PNG codec (`encode_jpeg` logs and returns `None` on failure; `decode_jpeg` accepts only JPEG/PNG up to `CLASSIFY_MAX_PIXELS` = 50 MP) |
+| `load_state()` / `save_state(state)` | Atomic owner-only writes to `data/state.json`. `save_state` serialises on the caller thread and coalesces disk flushes on a background writer thread (raising one `Notice` per outage; `close()` flushes the final snapshot). Unparseable or structurally broken files rotate to `state.json.corrupt` (`.1`..`.4`) and start empty; unreadable/unmovable files abort startup with owner diagnostics |
 
-Three smaller protocols hang off it:
+Four supporting protocols sit alongside `Platform`:
 
-| Protocol | Members | On the hub |
+| Protocol | Members | Hub implementation |
 |---|---|---|
-| `FrameSource` | `fps`, `online`, `standby`, `grab()`, `set_monitoring(active)`, `close()` | A PyAV reader thread per camera |
-| `FileStore` | `store(key, chunks)`, `read(key)`, `remove(key)` | Print files, their previews and the frames kept from each print, on disk under `data/prints/` |
-| `PluginRuntime` | `attach()`, `on_event()`, `reload()`, `serve()`, `authorise()`, `gate_paths()`, `close()` | QuickJS in WebAssembly, under wasmtime |
+| `FrameSource` | `fps`, `online`, `standby`, `grab()`, `set_monitoring(active)`, `close()` | Per-camera PyAV reader thread |
+| `FileStore` | `store(key, chunks)`, `read(key)`, `append(key, data)`, `read_range(key, offset, size)`, `remove(key)` | Owner-only files under `data/prints/` (print library, previews, review frames, recordings, score traces and context snapshots) |
+| `PluginRuntime` | `attach()`, `on_event()`, `reload()`, `serve()`, `authorise()`, `gate_paths()`, `close()` | QuickJS WASI inside wasmtime |
+| `Socket` ([`engine/sockets.py`](../printguard/engine/sockets.py)) | `send(text)`, `close()` | `websockets` connection + reader task |
 
-A `Frame` is the RGB array, a `seq` that identifies it and its capture time.
+`Notice` holds a message, `recovered` flag and optional camera ID; `Frame` holds the RGB numpy array, monotonic `seq` and capture timestamp.
 
-[`tests/fakes.py`](../tests/fakes.py) implements the same protocols in memory, with synthetic
-cameras, a canned model and recorded HTTP. That is how the engine tests drive alerts, outages
-and printer actions in milliseconds with no camera, model or network.
+[`tests/fakes.py`](../tests/fakes.py) implements the full contract in memory with synthetic cameras, canned inference scores and recorded HTTP, letting the test suite simulate outages, streaks and printer pauses in milliseconds.
 
 > [!IMPORTANT]
-> The engine never imports from `server/`, and its own logic does no I/O outside `Platform`.
-> If a feature needs a runtime service, add it to the `Platform` protocol and implement it in
-> `server/platform.py` and in the test fake.
+> Never import from `server/` inside `printguard/engine/`, and keep engine logic free of direct I/O.
+> When a new feature needs runtime access, extend `Platform` and implement it in both
+> `server/platform.py` and `tests/fakes.py`.
 
-HTTP adapters go through `platform.http`, so the tests pin every request they make. Adapters
-built on a vendor's client library open their own connections:
+HTTP adapters call `platform.http` so `tests/test_adapters.py` can pin exact requests. Vendor-library adapters manage their own sockets/clients:
 
-| Module | Reaches outside `Platform` through |
+| Module | External I/O |
 |---|---|
-| [`integrations/bambu.py`](../printguard/engine/integrations/bambu.py) | paho MQTT on one connection held per printer, `ftplib` over TLS and raw sockets |
-| [`integrations/elegoo.py`](../printguard/engine/integrations/elegoo.py) | pycentauri, which holds its own connection, a DNS lookup and a temporary file for an upload |
-| [`integrations/prusa.py`](../printguard/engine/integrations/prusa.py) | pyprusalink with its own httpx client |
-| [`notifiers/native.py`](../printguard/engine/notifiers/native.py) | desktop-notifier and a temporary snapshot file |
-| [`urls.py`](../printguard/engine/urls.py) | A DNS lookup, to tell whether a plugin's URL lands on a private address |
-| [`logs.py`](../printguard/engine/logs.py) | The rotating log file |
+| [`integrations/bambu.py`](../printguard/engine/integrations/bambu.py) | `paho-mqtt` persistent connection, TLS `ftplib` and raw sockets |
+| [`integrations/elegoo.py`](../printguard/engine/integrations/elegoo.py) | `pycentauri` connection, DNS lookup and temp upload file |
+| [`integrations/creality.py`](../printguard/engine/integrations/creality.py) | Persistent `websockets` connection per printer |
+| [`integrations/prusa.py`](../printguard/engine/integrations/prusa.py) | `pyprusalink` with its own `httpx` client |
+| [`notifiers/native.py`](../printguard/engine/notifiers/native.py) | `desktop-notifier` and temporary alert JPEG |
+| [`logs.py`](../printguard/engine/logs.py) | Rotating log file |
 
-The tests cover those adapters by monkeypatching their private seams, such as Bambu's
-`_pull_report` and `_publish`. See [`tests/test_adapters.py`](../tests/test_adapters.py).
+Tests cover these by monkeypatching their private connection hooks (e.g. Bambu's `_pull_report` and `_publish`).
 
 ## The protocol
 
-Commands, UI to engine. The table is the engine's `_handlers` map:
+Every command accepted by `Engine._handlers`:
 
 | Group | Commands |
 |---|---|
@@ -149,156 +137,102 @@ Commands, UI to engine. The table is the engine's `_handlers` map:
 | Printers | `printer.add`, `printer.update`, `printer.remove`, `printer.action`, `printer.heat`, `printer.test`, `printer.cameras.refresh` |
 | Prints | `print.add`, `print.update`, `print.remove`, `print.start` |
 | Monitors | `monitor.add`, `monitor.update`, `monitor.remove` |
-| History | `history.get`, `snapshot.get`, `review.get`, `review.send`, `review.retry`, `review.dismiss` |
+| History | `history.get`, `snapshot.get`, `review.get`, `review.add`, `review.send`, `review.retry`, `review.dismiss`, `review.delete`, `recording.frame`, `recording.delete` |
 | Plugins | `plugin.install`, `plugin.remove`, `plugin.update`, `plugin.code`, `plugin.catalogue`, `plugin.page`, `plugin.http`, `plugin.socket`, `plugin.call`, `plugin.answer`, `plugin.publish`, `plugin.secrets`, `plugin.oauth`, `plugin.effect` |
-| System | `settings.update`, `notify.test`, `notify.send`, `token.create`, `token.remove`, `update.check`, `update.releases`, `report.send`, `report.bundle` |
+| System | `settings.update`, `notify.test`, `notify.send`, `token.create`, `token.remove`, `update.check`, `update.releases`, `update.install`, `report.send`, `report.bundle` |
 
-Every command may carry a `req_id`, echoed on the responding event so the UI can resolve
-pending requests. A command that succeeds ends with a `state` event carrying that `req_id`,
-or with its own event for the four that only read, and one that fails ends with an `error`,
-an unknown command included. An error that carries no text of its own, as a timeout does, is
-reported by its type.
+Commands may pass a `req_id` echoed on the reply. Successful commands broadcast a `state` event (or their dedicated response event for read-only queries); failures return `error`. `FINISHING_COMMANDS` (`camera.remove`, `printer.update`, `printer.remove`, `printer.cameras.refresh`, `monitor.remove`, `print.remove`, `settings.update`, `plugin.install`, `plugin.remove`, `plugin.update`, `plugin.secrets`) run under `Engine._background` so they complete cleanly even if the calling WebSocket closes or times out.
 
-Events, engine to UI:
+Unknown IDs fail on both update and remove, unknown keys/bad values fail (with numeric monitor/camera bounds clamped, except `printer.heat` which rejects out-of-range targets), `camera.add` requires string device/path/url values, and `settings.update` accepts only `notifiers`, `update_check`, `auto_update`, `skipped_version`, `whats_new_seen`, `mqtt`, `theme`, `themes`, `glass`, `layout`, `model`, `inference_runtime`, `catalogue_url`, `fault_grace_s`, `preheat`, `feedback` and `recording_days` (`0`, `3`, `7` or `14`). Adapter configs and `mqtt` validate declared field types (and `mqtt` rejects unknown fields). Empty-message exceptions report their class name.
 
-| Event | Carries |
+`printer.test`, `notify.test` and `report.send` succeed as commands and carry `ok` inside their own events. `review.send` and `review.retry` kick off background uploads (refused when `settings.feedback == "off"`), emitting `review_sent` after the closing `state` under the same `req_id`. Re-submitting an uploading print updates its selections without re-sending already-uploaded frames.
+
+Events sent from the engine:
+
+| Event | Contents |
 |---|---|
-| `state` | Full snapshot, on connect, after every command that can change it and on a 1 s ticker. `history.get`, `snapshot.get`, `review.get` and `camera.snapshot` only read, so they save nothing and answer with their own event alone. The commands in `UNSAVED_COMMANDS`, such as `discover`, `printer.test`, `notify.test`, `update.check`, `report.bundle` and a plugin's requests, change nothing that is stored, so they save nothing either and their closing `state` goes only to the transport that sent them. The fields are listed below |
-| `result` | One monitor's score, sampled at up to 5 Hz per monitor |
-| `alert` | A sustained defect, with the action taken |
-| `warning` | Watchdog conditions and their recovery, an MQTT broker the bridge cannot reach, once when the outage starts and once when it ends, and what the platform reports through `take_notices()` |
-| `device` | A printer's status, progress, job, time left and heaters |
-| `print_started` | A file from the library has been sent to a printer and started |
-| `discovered`, `printer_test`, `notify_test` | Command responses |
-| `history`, `snapshot`, `review` | Risk history buckets, a kept frame's JPEG, and the frames kept from one print, each delivered only to the transport that asked |
-| `review_sent` | How far a reviewed print's upload got, with the refusal code and retry time when it is queued |
-| `frame` | A camera's current picture as a JPEG, the answer to `camera.snapshot`. A camera on standby or offline has none, and the command fails |
-| `releases` | The changelog history the update dialog browses |
-| `token_created` | A new API token's secret, delivered only to the transport that asked, never to the others and never written to the log |
-| `report_sent`, `report_bundle` | Bug report outcome, and the downloadable diagnostics zip |
-| `plugin_code`, `plugin_page`, `catalogue`, `plugin_effect` | A plugin's source for its sandbox, the page files a zip install carries, the reviewed-plugin catalogue, and an effect a dashboard performs for a plugin that has no screen of its own |
-| `plugin_oauth` | The provider URL the dashboard opens to start a plugin's sign-in |
-| `http`, `socket` | An answer to a plugin's own request, and a frame on a socket it is holding, both addressed to the plugin that asked |
-| `call`, `answer`, `message` | One plugin's question to another, the reply, and a message published on a channel other plugins listen to |
-| `error` | Anything that failed, including failed printer actions and a Home Assistant command the bridge could not run |
+| `state` | Full hub snapshot on connect, after state-mutating commands, after update checks/OAuth sign-in, and on the 1 s ticker. Pure reads (`history.get`, `snapshot.get`, `review.get`, `recording.frame`, `camera.snapshot`) skip saving and emit only their own event. `UNSAVED_COMMANDS` (`discover`, tests, `update.check`, `report.bundle`, plugin requests) skip saving and send their closing `state` only to the caller |
+| `result` | Per-monitor score, thresholded verdict and smoothed latency `ms` (throttled to 5 Hz per monitor) |
+| `alert` | Sustained defect with score and outcome (`none`, `pause`, `cancel` or `failed`) |
+| `warning` | Watchdog faults/recoveries, MQTT outages/recoveries, `take_notices()`, printer webcam errors, alert JPEG encoding failures and dropped transport sinks (`recovered` indicates direction) |
+| `device` | Printer status, progress, job, remaining time and heaters when changed or after a printer command |
+| `print_started` | Print library file uploaded and started on a printer |
+| `discovered` | Response to `discover` |
+| `printer_test`, `notify_test`, `history`, `snapshot`, `review`, `recording_frame` | Caller-scoped responses for tests, history, snapshots, review details and recorded scrubber frames |
+| `review_sent` | Review upload progress, refusal code and `retry_at` |
+| `frame` | Response to `camera.snapshot` (fails if camera is offline/standby) |
+| `releases` | Full release notes list for the update dialog |
+| `token_created` | Newly minted API token secret (caller-only, never logged) |
+| `report_sent`, `report_bundle` | Bug report status and downloadable diagnostics zip |
+| `plugin_code`, `plugin_page`, `catalogue`, `plugin_effect` | Plugin source for browser sandboxes, zip page assets, catalogue (with `supported` checked against `min_printguard`) and worker-to-UI effects |
+| `plugin_oauth` | OAuth authorisation URL to open in the dashboard |
+| `http`, `socket` | Plugin HTTP responses and WebSocket frames |
+| `call`, `answer`, `message` | Inter-plugin RPC and pub/sub events |
+| `error` | Failures, including failed printer actions and rejected Home Assistant commands |
 
-`state_event()` in [`engine/engine.py`](../printguard/engine/engine.py) returns these fields:
+Fields inside `state_event()` ([`engine/engine.py`](../printguard/engine/engine.py)):
 
-| Field | Holds |
+| Field | Contents |
 |---|---|
-| `host`, `version`, `update` | The deployment, the running version and the release status |
-| `cameras`, `printers`, `prints`, `tokens`, `plugins` | The public record of everything in each registry |
-| `monitors` | Each monitor with `watching` and its latest `result` |
-| `reviews`, `feedback_hub` | A count of the frames kept from each print with its review status, and the public half of the hub's training inbox token |
-| `settings` | Notifier configs, MQTT, theme, custom themes, glass, layout, inference runtime, catalogue URL, grace period, preheat presets, and whether to check for updates and ask for print reviews |
-| `stats` | `inference_device`, `infer_ms` and `capacity_fps` from the scheduler |
-| `integrations`, `notifiers` | Adapter metadata the config forms are drawn from |
-| `plugin_permissions`, `plugin_events`, `plugin_event_permissions`, `plugin_oauth_callback`, `plugin_platforms`, `plugin_assets` | The plugin policy both sandboxes apply |
+| `host`, `version`, `update`, `installs_updates` | Deployment target, package version, release check status (`null` until checked, with `ready` naming a downloaded release) and whether the hub installs its own updates |
+| `cameras`, `printers`, `prints`, `tokens`, `plugins` | Public registry views (no token hashes, no plugin code/secret values, no adapter secrets, no Bambu access codes, URLs redacted) |
+| `monitors` | Monitor configs plus `detecting` (switched on and its printer printing), `watching` (detecting with a registered camera), latest `result` and active `alert` |
+| `reviews`, `feedback_hub` | Per-print frame/recording summaries and review statuses, plus the public half of the hub's training token |
+| `startup_warnings` | Boot-time warnings (skipped GPU, reset setting, dropped record) retained until restart and toasted once per page load |
+| `settings` | Public settings (notifier configs without secrets, MQTT without password, theme/custom themes/glass/layout, model, runtime, catalogue URL, grace period, preheat presets, update check and automatic installs, skipped release, the last release whose highlights were shown, feedback/recording settings) |
+| `secrets_set` | Map of stored secret field names for notifiers and MQTT (`{"notifiers": {...}, "mqtt": [...]}`) |
+| `stats` | `inference_device`, `infer_ms` and `capacity_fps` |
+| `integrations`, `notifiers` | Adapter schemas driving UI forms |
+| `plugin_permissions`, `plugin_events`, `plugin_event_permissions`, `plugin_oauth_callback`, `plugin_platforms`, `plugin_assets` | Shared plugin sandbox policy |
 
-Each socket gets its own queue in [`server/events.py`](../printguard/server/events.py). Ordered
-events and command responses leave first and are never dropped. A slow transport keeps only
-the newest ticker `state` and the newest `result` per monitor.
+[`server/events.py`](../printguard/server/events.py) gives each WebSocket its own queue: ordered events and command responses flush first without dropping, while slow clients conflate ticker `state` snapshots and per-monitor `result` events.
 
-The engine socket runs each command a tab sends as its own task, so a slow one such as
-registering a stream does not hold a pause behind it. A command that waits on nothing finishes
-before the next one starts, which covers every auto-saved update. A tab with 16 commands
-running is not read from until one finishes. A frame that is not a JSON
-object is answered with an `error` event. Both sockets refuse a handshake that names no
-`Origin`, and the publish socket closes on a text frame.
+The engine WebSocket runs each command in its own task (up to 16 concurrent per tab) so slow operations like opening a stream never block a pause; non-yielding updates finish immediately in order. Strict JSON is enforced in both directions (`NaN`/`Infinity` rejected), frame size caps at 24 MiB (`WEBSOCKET_MAX_BYTES`) to accommodate 12 MB plugin zips, missing `Origin` is rejected, and the browser-publish socket closes on text frames or a 32 MB remux backlog.
 
-The message of every `warning` and `error` loses each stored credential in `emit()`, before it
-is logged or broadcast, because it often quotes an exception a library raised. A value shorter
-than 8 characters is only removed where it stands alone, so a short login does not break up
-ordinary words.
+Every `warning`, `error`, `printer_test` and `notify_test` message runs through credential scrubbing before logging or broadcasting (values under 8 chars only match whole tokens so short usernames don't mangle normal words; deployment credentials come from `Platform.secrets`).
+
+[`engine/credentials.py`](../printguard/engine/credentials.py) strips secrets from snapshots and merges saved secrets back on `printer.update`, `settings.update`, `notify.test` and `printer.test` (when given a printer `id`): blank/omitted secrets preserve saved values, `null` clears them, unchanged redacted URLs preserve saved logins, changing a host/URL/port without resending secrets returns an error, changing a printer's `provider` resets its config, and submitting `[redacted]` in a URL is rejected.
 
 ## Resources and monitors
 
-A camera is a video source and a printer is a control-service connection. Both are
-registered resources, created and deleted only in their own registry. A monitor binds one of
-each, the printer optionally, and carries the inference thresholds and the
-defect-response policy.
+Cameras and printers are independent registries; monitors bind one camera and an optional printer alongside their thresholds and defect policy:
 
-| Monitor field | Default | Clamped to |
+| Monitor field | Default | Clamped range |
 |---|---|---|
-| `threshold` | 0.75 | 0.05 to 0.95 |
-| `consecutive` | 3 | 1 to 30 |
-| `cooldown_s` | 60 | 0 to 600 |
-| `on_defect` | `none` | `none`, `pause` or `cancel` |
-| `notify` | off | |
+| `enabled` | `true` | Auto-detect with a printer, or whether it watches without one |
+| `override` | `null` | `true` or `false` while started or stopped by hand, with a printer only |
+| `threshold` | `0.75` | `0.05` to `0.95` |
+| `consecutive` | `3` | `1` to `30` |
+| `cooldown_s` | `60` | `0` to `600` |
+| `on_defect` | `"none"` | `"none"`, `"pause"`, `"cancel"` |
+| `notify` | `false` | |
+| `pause_on_camera_loss` | `false` | |
 
-A camera's `detect_fps` caps its inference rate. It defaults to 60 and is clamped to between
-0.1 and 60. [Monitoring](monitoring.md) covers how to choose these.
+Camera `detect_fps` defaults to `60` and clamps to `0.1` to `60`.
 
-A printer integration that exposes a webcam registers it automatically as a camera owned by
-that printer through `Camera.printer_id`, covering the OctoPrint and Moonraker stream URLs, the
-Elegoo Centauri chamber camera, and the Bambu chamber camera, over RTSP on the X1 and H2
-series or the proprietary port 6000 protocol on the A1 and P1. The adapter's optional
-`cameras()` declares them, and the engine reconciles them on printer add and update, and on
-demand through `printer.cameras.refresh` to pick up a camera attached later. One printer is
-reconciled by one caller at a time, and a camera whose source changed with the printer's
-connection details is attached again at the new address with its name and tuning kept. A
-printer whose connection details change also loses the status last read through the old ones,
-so its monitors watch until the new address answers. Such
-cameras cannot be removed on their own and are dropped with their printer. See
-[printers](printers.md) and [cameras](cameras.md).
+Printer adapters exposing webcams declare `cameras()`, reconciled asynchronously in the background after adding/updating a printer, on `printer.cameras.refresh`, and once per printer after its first successful poll on boot. Reconciliation never interrupts a working camera or an unwatched camera (waiting `CAMERA_SETTLE_S` for cameras still opening), serialises per printer, updates existing printer cameras in place when connection details move (preserving name and tuning), never duplicates a manually registered stream, and resets cached printer status when connection settings change. Printer-owned cameras (`Camera.printer_id`) delete automatically with their printer.
 
-A print file is the third registered resource. The bytes are far
-too large for the protocol, so the hub's own upload route streams them into the platform's
-`files` store under an id it mints and `print.add` then registers the record, reading the
-slicer's estimates, temperatures and preview out of the file through
-[`engine/gcode.py`](../printguard/engine/gcode.py). A `nozzle` or `bed` target on `print.add`
-rewrites the stored file first. Before uploading, the dashboard sends the same head and tail
-of the file that module reads to `/api/prints/inspect`, so its upload panel shows what the slicer
-wrote while the file is still on the user's device. Where the slicer wrote no preview the
-dashboard draws one from the toolpath and adds it to the gcode as a standard thumbnail block,
-so the record arrives with a picture like any other.
-A file carries the printers it is tagged for, checked against the adapter's `formats` when the
-tag is set, and `print.start` re-polls the printer and refuses unless it answers idle before
-the adapter's `print_file()` uploads and starts it. A second `print.start` for a printer still
-being sent a file is refused.
+Print files stream directly to `platform.files` via HTTP before `print.add` parses slicer metadata with [`engine/gcode.py`](../printguard/engine/gcode.py) (applying any first-layer temperature offsets). Pre-upload inspection hits `/api/prints/inspect` with just the head and tail of the file, and the browser injects a rendered thumbnail if the slicer omitted one. `print.start` re-polls the printer, verifies it is idle, prevents concurrent uploads to the same printer and calls `adapter.print_file()`.
 
-API tokens and installed plugins are held in the same registry module and saved with the rest
-of the state.
+Docker sets `PRINTGUARD_CAMERAS=auto`, causing `discover_cameras()` to tag passed-in USB devices as `declared` with deterministic IDs reconciled at boot:
 
-A deployment can declare video devices the same way. The Docker image sets
-`PRINTGUARD_CAMERAS=auto`, so every capture device passed into the container comes back from
-`discover_cameras()` marked `declared`, and the engine reconciles those into the registry at
-boot under a deterministic id through `Camera.declared`. A declared camera keeps the name and
-tuning it was given across restarts and cannot be removed on its own.
-
-| Device at boot | Its camera |
+| Device state at boot | Result |
 |---|---|
-| Listed and declared | Registered, or marked `declared` again if it was already there |
-| Listed, no longer declared | Dropped |
-| Not listed | Kept, offline and no longer `declared`, so `camera.remove` works on it |
+| Present and declared | Registered (or re-marked `declared` keeping name/tuning) |
+| Present, no longer declared | Dropped |
+| Missing | Kept offline with `declared` cleared so it can be removed |
 
-A monitor keeps its `camera_id` when a declared or printer-owned camera is dropped, so it
-watches again when the camera returns under the same id. Only `camera.remove` and
-`printer.remove` clear the binding.
+Monitors keep their `camera_id` if a declared or printer-owned camera temporarily disappears, resuming automatically if it returns; only explicit `camera.remove` or `printer.remove` clears monitor bindings.
 
 ## Scheduling inference
 
-A camera registers with a 15 fps placeholder. Its native frame rate is read from the source
-when it attaches, and read again on every 1 s tick and every re-attach. Allocation is fully
-dynamic:
+New cameras start with a 15 fps placeholder until attached, updating native FPS on each 1 s tick and re-attach. Allocation is dynamic:
 
-1. A smoothed estimate of observed inference latency, a camera's own image adjustments
-   included, continuously yields the sustainable total rate, `workers / latency`. `workers` is measured once when the runtime loads, by
-   adding concurrency until throughput stops growing, so the division holds rather than
-   extrapolating past a ceiling the host cannot reach. See
-   [model runtimes](hardware.md#model-runtimes).
-2. That capacity is water-filled across in-use cameras with max-min fairness, so no camera is
-   allocated beyond its native fps, or beyond the detection rate its user capped it at, and
-   surplus flows to cameras that can use it.
-3. A free worker takes the most overdue camera and grabs its freshest frame at dispatch
-   time. Frames carry a sequence identity, so the same frame is never inferred twice and
-   results always describe the present, not a backlog. With nothing due, the dispatcher
-   sleeps until the earliest idle camera's interval is up or any inference comes back, so a
-   camera capped to a low rate never sets the pace for a faster one beside it.
+1. Smoothed inference latency (including per-camera image adjustments) gives sustainable throughput `workers / latency`, where `workers` was measured once on model load.
+2. Capacity is water-filled across active cameras using max-min fairness, capped by each camera's native FPS and user `detect_fps`.
+3. Free workers always pick the most overdue camera and grab its latest frame at dispatch time. Frame sequence numbers ensure no frame is scored twice and backlogs never build up. When nothing is due, the dispatcher sleeps until the next camera's interval or any worker finishes.
 
-Changing `settings.inference_runtime` waits for the inferences in flight before the new runtime
-loads. One that has not come back after 10 s is given up on and the command fails with the
-runtime unchanged.
+Changing `settings.model` or `settings.inference_runtime` waits up to `RUNTIME_DRAIN_TIMEOUT_S` (10 s) for in-flight inferences before swapping runtimes; if draining times out, the switch aborts unchanged.
 
 ```mermaid
 flowchart LR
@@ -310,19 +244,9 @@ flowchart LR
     pick --> fresh["grab its freshest frame<br/>never the same frame twice"]
 ```
 
-MediaMTX bursts the buffered GOP on RTSP connect, so stream fps is trusted from the SDP
-`average_rate`, and otherwise measured only after a warm-up. A Bambu A1 or P1 camera is always
-measured, since the raw MJPEG demuxer it is read through declares 25 for every stream.
+Because MediaMTX bursts its buffered GOP on RTSP connect, stream FPS comes from SDP `average_rate` when available (otherwise measured after warm-up; Bambu A1/P1 MJPEG streams are always measured because the raw demuxer reports a dummy 25 fps).
 
-Hub camera capture is demand-driven. A source stays active while an enabled monitor is
-watching or while an HLS viewer is requesting it. MediaMTX pulls RTSP, RTMP and WHEP sources
-on demand, and PrintGuard wakes its own MJPEG, Bambu and device-camera publisher for
-viewers. A positively idle printer lets the source sleep, while an unknown or unreachable
-printer keeps it active.
-
-A pull path is added through MediaMTX's API and lives in its memory. When the supervisor
-restarts a MediaMTX that exited, the hub adds every path again once the new one answers, so a
-sleeping camera's live view is there for the next viewer.
+Capture is demand-driven: cameras stay awake only while an enabled monitor is watching or an HLS viewer is connected. If MediaMTX crashes and the supervisor restarts it, the hub re-registers all pull paths automatically once it answers.
 
 ## The defect pipeline
 
@@ -342,120 +266,94 @@ sequenceDiagram
     P-->>S: classification result
     S->>E: _on_result(camera, frame, result)
     E-->>E: defect_score, record in history, emit result (up to 5 Hz)
-    E->>W: on_score(monitor, frame, score)
+    E->>W: on_score(monitor, frame, score), answering the streak and whether it fired
     alt score ≥ threshold for N consecutive frames, outside the cooldown
         W-->>W: start the cooldown
         W->>I: pause / cancel the linked printer (retried on failure)
         I-->>W: ok, or "failed" after retries
         W-->>W: emit alert event (action included)
         W->>N: snapshot + outcome to every configured channel, if notify is on
-        W->>I: re-read the printer, so a paused print stands the monitor down
-        W->>E: note_alert (snapshot into history)
+        W->>E: note_alert (alert into history, frame kept for the review)
+        W->>I: re-read a printer that took the action, so its monitor stands down
     else score below threshold
         W-->>W: streak and alert reset
     end
-    E-->>E: consider the frame for the print's review
+    E-->>E: consider the frame for the print's review, with its Scoring
 ```
 
-[`engine/vision.py`](../printguard/engine/vision.py) holds every image step. `transform`
-applies the camera's settings in a fixed order, so rotation, then the crop in the rotated
-frame's coordinates, then brightness, contrast and sharpness. `preprocess` resizes the
-shortest edge to 256 with Pillow's bilinear filter, converts to luminance, centre-crops to 224
-and normalises. `classify` picks the nearest class prototype by Euclidean distance.
+[`engine/vision.py`](../printguard/engine/vision.py) handles all image processing: `transform` applies rotation, crop (in rotated coordinates) and brightness/contrast/sharpness. `preprocess` replicates the exact torchvision eval pipeline each model trained with (bilinear shortest-edge resize, luminance conversion for Legacy, centre crop and normalisation using `metadata.json`: 256 -> 224 for Standard/Legacy, 293 -> 256 for Light). `squares` tiles wide crops into overlapping squares (`SQUARE_OVERLAP = 0.2`, up to `LONGEST_RATIO = 4`) and `scheduler.infer_squares` takes the highest risk score (uncropped cameras score the centre square once; `/classify` tiles the full image). Non-finite model outputs raise an inference error rather than polluting scores.
 
-`defect_score` maps the two distances to `0.5 * (1 + tanh((success² - failure²) / 2))`, the
-softmax over negative squared distances the model was trained with. 0.5 is the decision
-boundary, and a frame that could not be classified scores 0.5.
+`adjust` processes frames in cache-friendly blocks (`ADJUST_BLOCK_PIXELS = 32,768`, with a 1-row border for sharpening) so float32 temporaries (~400 KB) stay inside a Raspberry Pi 5 core's 512 KB L2 cache. Brightness and contrast fuse into one multiply-add and box blur separates into row/column passes (within 1 pixel level of unfused math). Median Pi 5 timings at brightness 1.1, contrast 1.05, sharpness 0.5:
 
-The engine runs `_on_result` for every monitor on that camera that is watching. Each score
-goes into [`engine/history.py`](../printguard/engine/history.py), which is held in memory and
-lost on restart. The frame that fired each alert is kept on disk by [print reviews](#print-reviews):
+| Resolution | Whole frame (ms) | Blocked (ms) |
+|---|---:|---:|
+| 1280×720 | 57 | 14 |
+| 1920×1080 | 137 | 32 |
+| 2304×1296 | 225 | 45 |
+| 3840×2160 | 642 | 146 |
 
-| Series | Size |
-|---|---|
-| Rollup buckets | 60 s each, the newest 1440, so 24 hours of watching |
-| Alert log | The newest 50 |
+Standard and Light end with a temperature-scaled sigmoid so their output is directly a calibrated `defect_score`; Legacy computes `0.5 * (1 + tanh((success² - failure²) / 2))` in float64 against its two class prototypes. All three use `0.5` as the decision boundary.
 
-An alert starts the monitor's `cooldown_s`, and no second response fires inside it or while
-the first is still in flight. The cooldown ends once the printer reports the print over, so it
-never carries into the next one, and a pause keeps it. Push notifications have their own 30 s
-floor per monitor and outcome. A printer action is tried 3 times, 1 s apart, then reported as
-failed in the alert, the UI error feed and the push notification, and tried again after
-`ACT_FAILED_COOLDOWN_S` at the latest. A streak is dropped when its monitor stands down or is
-bound to another camera. The notification channels are sent to together with `NOTIFY_TIMEOUT_S`
-each, 30 s, so one that never answers cannot hold the response open.
+`_on_result` fans out each inference to all watching monitors on that camera, recording into in-memory [`engine/history.py`](../printguard/engine/history.py) (1,440 one-minute rollup buckets = 24 hours of watching, plus the latest 50 alerts). Alert snapshots persist on disk via [Print reviews](#print-reviews).
 
-Everything that writes to disk comes after the part that protects the print. A frame is
-scored and passed to the watchdog before it is considered for the review, and an alert is
-pushed before its frame is stored, so a full data volume raises an `error` event and costs
-only the kept frames.
+Triggering an alert starts `cooldown_s` (cleared when the printer finishes, preserved across pauses). Push notifications enforce a 30 s floor per monitor/outcome. Printer actions retry 3 times (`1 s` apart within `ACT_DEADLINE_S`), treating already-paused/finished states appropriately, and retry failed or unconfirmed stops after `ACT_FAILED_COOLDOWN_S` regardless of cooldown. Streaks clear on standby, camera swap, disconnect or stall. All notifiers fire in parallel with a 30 s timeout each.
+
+Disk writes always run *after* print protection: inference and watchdog alerts happen first, and state/storage errors emit `error` events without ever interrupting a pause or alert.
 
 ### Print reviews
 
-[`engine/reviews.py`](../printguard/engine/reviews.py) keeps a few frames from every print a
-monitor watches, scaled to 512px and stored in the `files` store, with their records in the
-persisted state so they survive a restart. With `settings.feedback` set to `off` it keeps only
-the alert frames, and switching it off dismisses every `ready` and `queued` print and deletes
-the other frames already held. A print runs from a monitor's first frame until its printer
-positively reports idle or error, or the monitor is disabled or removed, so a pause stays
-inside it. A print whose monitor has a defect response in flight stays open until that
-response has kept its alert frame, so a cancelled printer read idle while the notifiers are
-still answering can't close the print without it. A monitor with no printer closes its print
-after a day.
+[`engine/reviews.py`](../printguard/engine/reviews.py) saves selected frames per print (scaled to 512px) in `platform.files`, surviving restarts. With `settings.feedback == "off"`, only alert snapshots are kept (switching it off dismisses `ready`/`queued` prints and deletes non-alert frames). A print spans from first watched frame until the printer reports idle/error or the monitor is disabled (pauses keep it open; active alert responses hold closure until their alert frame is saved; printerless monitors roll over every 24 hours).
 
-| Kind | Kept | Chosen by |
+| Kind | Limit | Selection rule |
 |---|---|---|
-| `alert` | The last 40 | The frame that fired each alert, which is what the risk history gallery shows |
-| `near` | The top 5 | The highest scores under the threshold, at least a minute apart |
-| `spaced` | Up to 19 | One per interval, and every other one is dropped and the interval doubled at 20, so a long print keeps no more than a short one |
+| `alert` | Last 40 | Alert trigger frames (also shown in risk history). Dropping one drops its streak |
+| `streak` | 60 | The `consecutive - 1` frames behind the first alert of a streak, naming it in `alert`. Over the cap the oldest alert's whole streak goes |
+| `spike` | Top 5 | Frames at or over the threshold that fired nothing, at least 1 minute apart |
+| `near` | Top 5 | Highest sub-threshold scores at least 1 minute apart |
+| `spaced` | Up to 19 | Reservoir-style thinning (halves and doubles interval at 20) |
+| `added` | Up to 60 | Manually added from the print recording |
 
-The hub holds the last 20 prints or 200 MB and drops the oldest finished print first, so
-prints still running never push out every finished one. A print that ends with no frames kept
-is `dismissed`, since there is nothing to review. The
-`state` snapshot carries only a count per print, and `review.get` returns one print's frames.
+`sample` holds frames over the threshold in memory as JPEGs, at most `consecutive - 1` per monitor. When `on_score` says a frame fired, the held frames are kept as `streak` and the alert frame's id is reserved before anything is awaited, since `keep_alert` runs in the already scheduled response. A held frame that falls out of the window, or whose streak breaks first, competes as a `spike`. A streak that has fired holds nothing more, so an alert-only monitor re-alerting on a lasting defect keeps only the alert frames. A spaced frame that turns out to be in a streak stays `spaced` and gains the `alert` link, and the frame that fires is never also kept as spaced.
 
-A finished print can be [sent as training data](feedback.md). `review.send` records which
-frames show a failure and which were left out, and
-[`engine/feedback.py`](../printguard/engine/feedback.py) uploads the rest through
-`platform.http` to the Worker in [`feedback-worker/`](../feedback-worker), one frame per
-request. The upload runs as a background task and its progress rides in the `state` snapshot.
-It is deliberately absent from the REST API, the MCP server and the plugin permission table,
-so frames only leave the hub when a person presses Send in the dashboard.
+`spaced` and `near` wait until `Review.underway`, set once the printer reports printing past 0%, so heating and levelling (an empty bed) aren't kept. A monitor with no printer, or one whose printer hasn't answered, can't tell and starts at once.
+
+Every frame kept by `sample` or `keep_alert` carries its `Scoring`: `model`, `runtime`, `tiled` (the camera has a crop), `streak`, the printer's `status` and `progress`, and the monitor's `threshold`, `consecutive`, `cooldown_s` and `on_defect` at that moment. Frames added from the recording have none of it, since the index holds only time and score. An alert whose action is `pause` follows `pause` from `sent` to `held` once `settle` sees the printer paused, then `resumed` once it prints or prepares again, so a poll landing before the pause takes effect never reads as a resume. `settle` also records `Review.outcome` from the printer's `device_state.outcome` on the read that ends the print.
+
+Storage caps at 20 prints or 200 MB across monitors (pruning oldest finished prints first, excluding `queued` prints; empty prints end `dismissed` and prune first).
+
+When `settings.recording_days > 0`, prints also record one frame every 5 seconds into two files: appended JPEGs plus a 24-byte-per-frame binary index (time, score, offset, size) read via `read_range`, so abrupt shutdowns at worst drop the trailing entry. Recordings prune on send/ignore, after `recording_days`, on `recording.delete` or over the 2 GB total cap.
+
+Every scored frame also counts into the print's score trace (`review-<id>.trace`), recording on or off: `sample` holds the open 5 s bucket (highest score, frames scored, frames over the threshold, latest status and progress) in memory and appends it as a JSON line once the next begins. `settle` notes in `Review.pauses` each time the printer is first seen paused. `ReviewLibrary.context` picks, for each kept frame but a streak frame, the recorded frame nearest 15 s (±7.5 s) and 60 s (±15 s) before it with no pause in between, and `review.get` returns them per frame for the review page. `submit` snapshots them at 320px as `review-<id>-ctx<index>.jpg` before the recording is deleted, leaving out any within 15 s of a removed frame, and keeps earlier snapshots on a resubmit once the recording has gone.
+
+[`engine/feedback.py`](../printguard/engine/feedback.py) uploads reviewed prints one frame per HTTP request to [`feedback-worker/`](../feedback-worker) as a background task. A frame with context frames or the trace goes as one `multipart/form-data` body (`frame`, up to two `context` parts and `trace`, with `context_offsets` in `X-Frame`), which the Worker checks part by part without inflating anything and stores verbatim as one object, counted as one upload at its full size. The first frame the inbox takes carries the trace, gzipped under 32 KB by doubling the bucket width, and the snapshots and trace are deleted once the print is sent. Review uploads are intentionally excluded from REST, MCP and plugin permissions so training frames only leave when a human clicks **Send** in the dashboard. Each frame's `X-Frame` details are its `Scoring`, over the monitor's current rule for a frame without one, plus `outcome`, `alert`, `action` and `resumed`, with unknown values left out. The Worker takes every field after the original ten as optional, so older hubs keep uploading, and stores them as R2 custom metadata, which `pull.py` writes into `frames.jsonl` as it does the rest.
 
 | `status` | Meaning |
 |---|---|
-| `running` | The print is still being watched |
-| `ready` | It has ended and waits to be reviewed |
-| `dismissed` | Nobody wants to review it, or `settings.feedback` is `off` |
-| `queued` | It was reviewed and frames are uploading, or wait on a refusal's `retry_at` |
-| `sent` | Every chosen frame is in the inbox |
+| `running` | Print currently in progress |
+| `ready` | Finished and waiting for review |
+| `dismissed` | Empty or dismissed when feedback was switched off |
+| `skipped` | Upload cancelled by user |
+| `queued` | Uploading, or waiting on a rate/limit `retry_at` |
+| `sent` | All chosen frames uploaded |
 
-The Worker is the only writer to a private R2 bucket and holds every limit in one Durable
-Object, so the hub only reports what it was told. A refused print keeps its frames and the
-engine's ticker sends the rest once `retry_at` passes, six hours on where the refusal named no
-time or one already past on the hub's clock. A send cut short by a restart has no `retry_at` and is picked up on the next tick. A print dismissed while it uploads stops after the frame in flight. A frame over 150 KB is re-encoded once at 384px and skipped if it is still too big, as is one whose file is missing or that the Worker rejects as `details`, `not_jpeg`, `too_large` or `length`, since it could never be sent. A skipped frame leaves the submission, so `chosen` and `sent` count only what the inbox took. The Worker counts a network under an HMAC of its address, never the address, and counts a frame it already holds as no new upload. The hub's token is issued by the Worker
-and persisted, and the `state` snapshot carries only its public half as `feedback_hub`.
+The Worker enforces all limits via a single Durable Object. Failed/rate-limited uploads retry automatically on the engine ticker (after `retry_at`, 6 hours if none given, or 1 minute if already passed). Oversized frames (>150 KB) re-encode once at 384px and skip if still too big (missing/rejected frames skip too; if all frames skip, the print returns to `ready` with an error). First upload registers a hub token (serialised across concurrent sends) whose public half surfaces as `feedback_hub`.
 
 ## Failing safely
 
-A monitor's watching state gates inference
-([`monitors.monitor_watching`](../printguard/engine/monitors.py)):
+Inference gating lives in [`monitors.monitor_watching`](../printguard/engine/monitors.py):
 
-| Linked printer reports | Watched? | Why |
+| Linked printer state | Watched? | Reasoning |
 |---|---|---|
+| Monitor switched off | No | Auto-detect off, or stopped by hand |
+| Started by hand | Yes, unless `paused` | Watches before the print and while it's preparing, never during a pause |
 | No printer linked | Yes | Nothing to gate on |
-| No state yet | Yes | Cannot tell, so watch |
-| `printing` | Yes | The job needs eyes |
-| `idle`, `paused`, `error` | No, standby | Positively not printing |
-| `offline`, `unknown`, unreachable | Whatever it last reported | Contact lost mid-print keeps watching, and a printer switched off after a print stays in standby |
+| No poll received yet | Yes | Fail safe until confirmed idle |
+| `printing` | Yes | Print in progress |
+| `preparing` | No (standby) | Heating, homing and levelling before the part starts |
+| `idle`, `paused`, `error` | No (standby) | Positively not printing |
+| `offline`, `unknown`, unreachable | Last known state | Mid-print dropout keeps watching; powered-off idle printer stays on standby |
 
-Only a positive "not printing" stands inference down, and only a positive "printing" wakes
-it again ([`Printer.observe`](../printguard/engine/registry.py) keeps the last status the
-service could report, and it is saved with the printer so a restart keeps it too). A command sent from PrintGuard, such as a pause or starting a print
-from the library, re-reads the printer and re-gates straight away. The watchdog loop then keeps the
-pipeline honest. A condition has to hold for the grace period before it is announced, apart from the
-coverage warning below, so a brief outage passes unremarked, and it is then repeated every thirty minutes for as long as
-it lasts. Recovery is announced once health has held.
+Only a positive "not printing" puts a monitor on standby, and only positive "printing" wakes it (`Printer.observe` persists the last known state across restarts). A start or stop by hand is `override`, which `monitors.settle_override` hands back to Auto-detect once the two agree: a start once the part starts printing or the print pauses, a stop once it ends. It runs after every command, on boot and after every printer read, and never changes whether the monitor is watched. A monitor without a printer folds `override` into `enabled`, so the dashboard, REST and Home Assistant all start and stop detection the same way. Manual commands refresh printer state immediately via `Watchdog.refresh` (serialised against polls so stale polls can't overwrite fresh state).
 
 ```mermaid
 stateDiagram-v2
@@ -464,7 +362,7 @@ stateDiagram-v2
     Standby --> Watching: positively printing
     Watching --> Standby: positively not printing
     Watching --> Faulting: fault
-    Faulting --> Watching: recovered inside the grace period
+    Faulting --> Watching: recovered
     Faulting --> Warned: held for the grace period
     Warned --> Watching: healthy for the recovery hold
     note right of Warned
@@ -475,287 +373,201 @@ stateDiagram-v2
     end note
 ```
 
-The four watchdog conditions are a watched camera going offline or not being registered at
-all, a watched camera staying
-online but producing no fresh frames, since a frozen RTSP feed must not pass for monitoring,
-a watched camera that delivered frames for under 90% of the last ten minutes, and a linked
-printer whose state cannot be read, whether it is unreachable or reporting something the
-adapter does not recognise. The last one only counts while the monitor is watching, where it
-means a defect could not pause the print. A printer switched off after a print leaves its
-monitor in standby and warns about nothing. A monitor with no registered camera reads as not
-`watching` in the state, and a monitor that stands down forgets its camera faults, so the
-next print starts with a full grace period.
+The watchdog monitors four conditions: missing/offline watched camera, stalled camera (online with no completed inference for `STALL_GRACE_S` = 30 s), low coverage (<90% frame delivery over the last 10 minutes), and unreadable printer state while watching. Standby monitors forget prior camera faults so the next print gets a fresh grace period. A monitor with `pause_on_camera_loss` pauses its printer when an offline, stalled or missing camera is first announced, through the same retries as a defect pause. It never resumes the print, and after an outage it keeps the camera capturing, though nothing is inferred on it, and sends a recovery once the camera has held online for `RECOVER_HOLD_S`.
 
-The grace period is `settings.fault_grace_s`, two minutes by default, and it is clamped to
-between thirty seconds and fifteen minutes so it can be lengthened for a camera that drops
-out and comes straight back but never turned into an off switch. A camera that keeps
-dropping, or freezing and giving a frame each time it is re-attached, clears the grace period
-every time yet is only watching part of the print, which is what the coverage condition is
-for: the share of the recent window it delivered frames for is one warning about an
-unreliable feed rather than one per drop.
+Fault warnings (both dashboard toasts and push notifications) wait for `settings.fault_grace_s` (default 120 s, clamped 30 to 900 s), repeat every 30 minutes while unresolved, and suppress flapping by doubling recovery hold times from 1 minute up to 15 minutes. Camera re-attach runs on its own timer so longer grace periods never slow down recovery. A stall that transitions into a disconnect consolidates into one fault. Nothing in the alert path uses silent `except: pass`.
 
-Warnings surface as dashboard toasts, and go out through the notification channels when the
-monitor has `notify` on, so the watchdog suppresses flapping rather than repeating itself. A
-source that reconnects and drops
-again is still the same warning, and each announced recovery doubles how long the
-next one must hold before it is announced, up to fifteen minutes. Only the notification
-waits on the grace period. The dashboard shows a fault as it happens, and re-attaching a
-failed camera runs on its own timer, so a longer grace period never delays recovery. A stall
-starts once an online camera has gone `STALL_GRACE_S` without a completed inference and ends
-only when one completes again, so re-attaching the camera neither restarts its grace period
-nor counts as recovery, and the warning follows the last result by `STALL_GRACE_S` plus the
-grace period. A stall is not announced while its camera is offline, and an announced outage
-takes over from it, so a feed that froze and then dropped is one fault.
-Notifier delivery failures and inference crashes emit `error` events. There is no silent
-`except: pass` anywhere in the alert path.
+All background loops run under `Engine._repeat`, catching exceptions, emitting throttled `error` events (every 30 s) and retrying 1 second later.
 
-The scheduler, the printer poll, the health check and the state ticker each run one pass at a
-time under `Engine._repeat`. A pass that raises emits an `error` event and the loop carries
-on a second later, and a defect response that raises is reported the same way. A fault that
-repeats is reported once every 30 s.
+Watchdog constants ([`engine/watchdog.py`](../printguard/engine/watchdog.py)):
 
-The timings are constants at the top of [`engine/watchdog.py`](../printguard/engine/watchdog.py):
-
-| Constant | Value | Governs |
+| Constant | Value | Purpose |
 |---|---|---|
-| `DEVICE_POLL_S` | 5 s | The gap between reads of every printer's state, which are made together |
-| `WATCH_TICK_S` | 2 s | How often the health conditions are checked |
-| `GRACE_DEFAULT_S`, `GRACE_MIN_S`, `GRACE_MAX_S` | 120 s, 30 s, 900 s | The grace period and its clamp |
-| `REPEAT_EVERY_S` | 1800 s | How often a standing warning is repeated |
-| `RECOVER_HOLD_S`, `FLAP_HOLD_MAX_S` | 60 s, 900 s | The first recovery hold, and the ceiling it doubles towards |
-| `STALL_GRACE_S` | 30 s | How long an online camera may go without a completed inference before it counts as stalled |
-| `COVERAGE_WINDOW_S`, `COVERAGE_MIN` | 600 s, 0.9 | The window and share behind the coverage condition |
-| `RESTART_AFTER_S`, `RESTART_COOLDOWN_S` | 15 s, 60 s | How long a camera faults before it is re-attached, and the gap between attempts |
-| `ACT_ATTEMPTS`, `ACT_RETRY_S` | 3, 1 s | Printer action attempts and their spacing |
-| `ACT_FAILED_COOLDOWN_S` | 30 s | The longest a failed printer action waits before the next defect frame tries it again |
-| `NOTIFY_COOLDOWN_S` | 30 s | The floor between defect notifications with the same outcome for one monitor |
+| `DEVICE_POLL_S` | 5 s | Printer poll interval (parallel, non-overlapping per printer) |
+| `WATCH_TICK_S` | 2 s | Health evaluation cadence |
+| `GRACE_DEFAULT_S`, `GRACE_MIN_S`, `GRACE_MAX_S` | 120 s, 30 s, 900 s | Fault grace period default and bounds |
+| `REPEAT_EVERY_S` | 1800 s | Reminder interval for standing faults |
+| `RECOVER_HOLD_S`, `FLAP_HOLD_MAX_S` | 60 s, 900 s | Recovery hold duration and flap backoff cap |
+| `STALL_GRACE_S` | 30 s | Time without inference before counting as stalled |
+| `COVERAGE_WINDOW_S`, `COVERAGE_MIN` | 600 s, 0.9 | Unstable-feed coverage window and floor |
+| `RESTART_AFTER_S`, `RESTART_COOLDOWN_S` | 15 s, 60 s | Camera re-attach trigger and cooldown |
+| `ACT_ATTEMPTS`, `ACT_RETRY_S` | 3, 1 s | Printer action retries and spacing |
+| `ACT_DEADLINE_S` | 45 s | Total retry budget (plus adapter `slow_action_s`) |
+| `ACT_FAILED_COOLDOWN_S` | 30 s | Retry floor after a failed/unconfirmed stop |
+| `NOTIFY_COOLDOWN_S` | 30 s | Minimum gap between same-outcome defect pushes |
 
-A camera with no source at all is retried by the engine's ticker every 10 s.
+Engine and scheduler constants ([`engine/engine.py`](../printguard/engine/engine.py), [`engine/scheduler.py`](../printguard/engine/scheduler.py)):
+
+| Constant | Value | Purpose |
+|---|---|---|
+| `STATE_TICK_S` | 1 s | State broadcast, print settlement, review uploads, notice collection |
+| `REATTACH_EVERY_TICKS` | 10 | Retry cadence for unattached cameras |
+| `RESULT_EVENT_INTERVAL_S` | 0.2 s | Per-monitor `result` throttle (5 Hz) |
+| `REQUEST_TIMEOUT_S` | 15 s | Default `engine.request()` timeout (extended per command by `_time_allowed`: +`slow_action_s` and `READ_BACK_S` for printer commands, `CAMERA_OPEN_WAIT_S` for `camera.add`, 4× for `printer.cameras.refresh`, and drain + load allowance for model/runtime switches) |
+| `READ_BACK_S` | 5 s | Post-command printer state read-back timeout |
+| `CAMERA_OPEN_WAIT_S`, `CAMERAS_OPENED_IN_TURN` | 25 s, 4 | First-frame wait and refresh multiplier |
+| `CAMERA_SETTLE_S` | 10 s | Wait before replacing an opening printer camera |
+| `RUNTIME_LOAD_ALLOWANCE_S` | 60 s | Model load/benchmark budget after drain |
+| `RECENT_EVENTS_MAX` | 100 | Ring buffer size for `recent_events()` |
+| `UPDATE_CHECK_INTERVAL_S`, `UPDATE_RETRY_S` | 86400 s, 900 s | Daily update poll and retry after failure |
+| `RUNTIME_DRAIN_TIMEOUT_S` | 10 s | Max wait for in-flight inferences on runtime switch |
+| `NOTIFY_TIMEOUT_S` | 30 s | Per-channel notification timeout |
+| `LOOP_RETRY_S`, `FAILURE_REPORT_EVERY_S` | 1 s, 30 s | Background loop retry wait and error throttle |
+| `FEEDBACK_RETRY_S`, `FEEDBACK_RECHECK_S` | 21600 s, 60 s | Review upload retry intervals |
+| `LATENCY_SMOOTHING` | 0.25 | EMA weight for latency tracking |
+| `IDLE_POLL_S` | 0.25 s | Max dispatcher idle sleep |
+| `STALE_RETRY_S` | 0.1 s | Retry delay after no new frame or inference error |
+| `ERROR_THROTTLE_S` | 30 s | Per-camera inference error throttle |
 
 ## The programmatic surface
 
-The MCP server, REST API and Home Assistant MQTT bridge are thin transports over the same
-engine the UI talks to, so they add no logic of their own and cannot drift from the dashboard.
+REST, MCP and the MQTT bridge all stay thin so they can't diverge from the dashboard:
 
-- [`engine.request()`](../printguard/engine/engine.py) turns the broadcast protocol into
-  request and response by correlating a `req_id`, and `engine.snapshot()` encodes a camera's
-  freshest frame as JPEG.
-- [`server/api.py`](../printguard/server/api.py) is a FastAPI sub-app at `/api/v1`, each
-  route tagged with the scope it requires. Every write goes through `engine.request()`. The history route does too. Other reads
-  call the engine directly: the state, list and get routes use `state_event()` with printer,
-  notifier, MQTT and camera-source credentials stripped and each plugin's store left out, and the alert snapshot, camera frame,
-  classify and events routes use `monitor_snapshot()`, `snapshot()`, `classify()` and
-  `recent_events()`. `recent_events()` is the newest 100 alert, warning, device and error
-  events.
-- [`server/mcp.py`](../printguard/server/mcp.py) derives its tools from that app with
-  `FastMCP.from_fastapi`, leaving out the camera frame, the alert snapshot,
-  classify, and the print file download and upload, which carry a binary body. It adds three tools of its own,
-  `get_camera_frame` and `get_monitor_snapshot` returning native image content and `classify_frame` taking a base64
-  image, and enforces the route scope tags so a caller only sees the tools its token may use.
-- [`server/mqtt.py`](../printguard/server/mqtt.py) bridges the engine to Home Assistant. It
-  subscribes to engine events as a transport sink, reconciles one MQTT device per monitor
-  through Home Assistant discovery, and routes inbound commands, the Enabled switch and the
-  printer buttons, back through `engine.request()`. The discovery payloads, state blob and
-  command routing are pure functions, wrapped in an `aiomqtt` session that reconnects on
-  failure and on a settings change. Control is gated by broker access, not by a token.
+- [`engine.request()`](../printguard/engine/engine.py) correlates `req_id` responses into async request/reply; `engine.snapshot()` encodes a camera's latest frame.
+- [`server/api.py`](../printguard/server/api.py) mounts `/api/v1`, verifying bearer tokens and scopes *before* reading request bodies. Writes and history go through `engine.request()`; reads pull directly from `public_state()` (stripping plugin stores and token lists), `monitor_snapshot()`, `snapshot()`, `classify()` and `recent_events()` (last 100 alerts/warnings/errors, excluding noisy `device` events and command errors). Print uploads/downloads stream via [`server/prints.py`](../printguard/server/prints.py).
+- [`server/mcp.py`](../printguard/server/mcp.py) builds tools from the REST app via `FastMCP.from_fastapi` (calling REST in-process using a per-boot internal token), swaps binary endpoints for native image tools (`get_camera_frame`, `get_monitor_snapshot`, `classify_frame`), and filters visible tools by token scope.
+- [`server/mqtt.py`](../printguard/server/mqtt.py) subscribes via `add_sink`, publishes Home Assistant MQTT discovery payloads per monitor and routes inbound switches/buttons through `engine.request()`. All payload generation is pure, wrapped in an auto-reconnecting `aiomqtt` session.
 
-REST and MCP are gated by cumulative scopes, where `control` includes `read` and `manage`
-includes both. See
-[API & MCP](api.md).
+See [API & MCP](api.md) for routes, scopes and MQTT topics.
 
 ## Plugins
 
-Plugins are third-party code, and the engine runs none of it.
-[`engine/plugins.py`](../printguard/engine/plugins.py) only sources it: a fetch from GitHub at
-a resolved commit or a zip, manifest validation, a hash of every file, and a comparison against
-the catalogue. The registry holds the result beside the cameras, printers and tokens.
-
-Execution is a sandbox on each side. `PERMISSIONS` is the one policy both enforce, and it
-reaches the UI in the state snapshot as `plugin_permissions`, the way `integrations_meta()`
-already drives the config forms.
+The engine itself never executes third-party code. [`engine/plugins.py`](../printguard/engine/plugins.py) handles fetching (GitHub commits or zips), manifest validation, SHA-256 hashing and catalogue verification. `PERMISSIONS` is the single source of truth enforced identically on both hub and browser sides.
 
 ```mermaid
 flowchart LR
     engine["engine (state, commands)"] -- "permitted state" --> panel & page & worker
     panel["plugin.js<br/>plugin-sandbox.html<br/>opaque-origin iframe"] -- "node tree + effects" --> ui["UI draws it"]
-    page["panel.html<br/>plugin-panel.html<br/>opaque-origin iframe"] -- "its own markup + effects" --> ui
-    worker["worker.js<br/>QuickJS in wasm<br/>no fs, no sockets, fuel-capped"] -- "effects" --> engine
+    page["panel.html<br/>plugin-panel.html<br/>opaque-origin iframe"] -- "its own markup, or a node tree + effects" --> ui
+    worker["worker.js<br/>QuickJS in wasm<br/>no fs, no sockets, fuel-capped"] -- "effects" --> runtime["hub runtime checks them"]
+    runtime -- "checked effects" --> engine
     ui -- "checked effects" --> engine
 ```
 
-Both frames set `default-src 'none'`. A plugin ships either `plugin.js`, which
-returns a node tree the dashboard draws, or `panel.html`, which draws itself inside its frame.
+Browser sandboxes (`web/public/plugin-sandbox.html` and `plugin-panel.html`) are mounted via [`sandboxFrame`](../web/src/plugins.ts) with `default-src 'none'` and four layers of containment:
 
-Four things keep a frame from sending out what it is handed, and
-[`sandboxFrame`](../web/src/plugins.ts) is the one place both hosts get them from.
-
-| Measure | Closes |
+| Layer | What it prevents |
 |---|---|
-| `frame-src 'self'` on the dashboard, in `web/index.html` | A frame navigating itself to another host, or to a `data:` or `blob:` page |
-| The dashboard removes a frame on its second `load` | A frame that navigated within the hub staying alive |
-| State travels over a `MessagePort` transferred once at boot | A page that replaced the sandbox document hearing anything |
-| The bootstrap script is allowed by hash, with no `'unsafe-inline'` | A nested frame running its own script to get back the WebRTC constructors the bootstrap deleted. No engine has a policy directive for WebRTC |
+| `frame-src 'self'` in `web/index.html` | Navigating an iframe to external origins or `data:`/`blob:` pages |
+| Destroying the iframe on a second `load` event | Staying alive after navigating to another hub URL |
+| One-time `MessagePort` transfer at boot | A replaced document receiving state updates |
+| SHA-256 CSP script hash (no `'unsafe-inline'`/`'strict-dynamic'`) + `blob:` execution for panel scripts | Remote script loading, and nested iframes recovering deleted WebRTC constructors |
 
-The hash covers the inline script in each of `web/public/plugin-sandbox.html` and
-`plugin-panel.html`, so an edit to either script needs the new hash in that file's policy. The
-browser console prints it.
+Editing the inline bootstrap script in either sandbox HTML file requires updating its CSP hash (logged by the browser console).
 
-A sandbox asks for effects and PrintGuard carries them out, checking each against the grants
-first. That check belongs at the sandbox edge: by the time a command reaches the engine it is
-indistinguishable from one the dashboard sent.
+Plugin effects are checked at the sandbox edge before hitting `engine.handle()`, so by the time a command enters the engine it looks identical to one from the dashboard. Plugin source code isn't broadcast on the 1 s `state` tick; tabs fetch it on demand via `plugin.code` (ignoring replies whose `req_id` doesn't match).
 
-A plugin's source never rides in the state snapshot, which broadcasts every second. It travels
-on request through `plugin.code`. That response reaches
-every connected client, so a tab ignores one whose `req_id` is not its own, or a second tab
-starts a duplicate sandbox.
+Hub routes mount at `/plugins/<id>/` (invalid status/headers return `502` and disable the plugin). `gate` plugins intercept all other HTTP requests and WebSocket handshakes except `/api/health` and their own routes, caching `true` for 10 s per request signature and failing closed if crashed, permission-paused or corrupt at boot.
 
-The hub mounts `/plugins/<id>/` onto a plugin's route handler. A plugin holding the `gate`
-permission is asked about every other HTTP request except `/api/health` and its own routes,
-and about both WebSocket handshakes. An allowed HTTP answer is cached for 10 s per credential,
-method and path. A refusal is never cached.
-
-`PRINTGUARD_PLUGINS=off` starts with every plugin off, and the state snapshot reports each as
-disabled so the dashboard stops its half too. [Plugins](plugins.md) covers installing
-them and [what each permission grants](plugins.md#permissions), and
-[writing plugins](plugin-development.md) covers the API.
+Plugin store writes use key-level diffs (`{"written": {...}, "removed": [...]}`) so UI and worker halves never overwrite each other's keys; unchanged writes are no-ops, and rapid writes coalesce within 1 s. Booting with `PRINTGUARD_PLUGINS=off` disables all plugins on both hub and UI.
 
 ## Updates and bug reports
 
-`update.check` refreshes the release status against GitHub
-([`engine/updates.py`](../printguard/engine/updates.py)) and `update.releases` serves the
-changelog history the update dialog browses, each release with the `files_url` its notes'
-relative links resolve against. The engine also checks at boot and every 24
-hours after it while `settings.update_check` is on, and 15 minutes after a check that failed. With it off, `update.releases` serves an
-empty history until `update.check` is sent. The `state` snapshot carries only the status,
-meaning version, latest and whether an update is available, because every release's notes
-together dwarf the rest of the snapshot and the history is wanted only while that dialog is
-open.
+[`engine/updates.py`](../printguard/engine/updates.py) checks GitHub releases on boot and every 24 hours (retrying after 15 minutes on failure) while `settings.update_check` is on. Only the lightweight `update` summary (`current`, `latest`, `available`, `download`, `checked_at`, `releases_url`, `ready`) rides in `state`; full release notes fetch on demand via `update.releases` (with `files_url` to resolve relative links).
 
-`report.send` is the anonymous bug report
-([`engine/reports.py`](../printguard/engine/reports.py)). It is one user-initiated POST of a
-Sentry feedback envelope carrying the description, an optional contact email, user-attached files,
-the address the dashboard is open at, its user agent and window size,
-a diagnostics bundle and the engine and UI log tails, with every credential redacted, sent
-through `platform.http`. There is no SDK and no
-automatic telemetry, and nothing is sent unless the user submits a report. `report.bundle` packs
-those same scrubbed files into a zip the UI downloads instead, for a user who would rather
-read the diagnostics or take them somewhere else.
+The desktop app installs its own updates through `platform.updater`, which wraps [Velopack](https://velopack.io) in [`server/desktop.py`](../printguard/server/desktop.py) and reads the `releases.osx.json` or `releases.win.json` feed attached to each GitHub release. While `settings.auto_update` is on (the default for a hub with no saved state), each check downloads a newer release, as a delta when the last one is installed, unless it is `settings.skipped_version`. The downloaded version appears as `update.ready`, which the dashboard offers once per version. While `auto_update` stays on, the engine ticker installs it once `UPDATE_INSTALL_GRACE_S` (1 hour) has passed and no monitor is `watching` or has its printer paused or preparing, and `update.install` installs straight away, downloading first if it has to. Velopack never installs a download at launch by itself, so a skipped release stays skipped. Installing hands the release to Velopack, shuts the app down the same way a termination signal does, and Velopack swaps the bundle and opens it again. `PRINTGUARD_UPDATE_FEED` points the updater at a local feed instead, which is how CI updates an installed app to a version it packed itself.
+
+`settings.whats_new_seen` is the last version whose highlights the dashboard has shown. A hub with no saved state starts at its own version, so only a hub that was updated sees them. On its first snapshot, after the introduction, the dashboard opens a What's new dialog with every release in `WHATS_NEW` ([`web/src/guide.tsx`](../web/src/guide.tsx)) newer than that and not newer than the running version, then sets it to the running version. It takes priority over the update offer.
+
+[`engine/reports.py`](../printguard/engine/reports.py) sends anonymous, user-initiated bug reports as a single Sentry feedback envelope over `platform.http` (no Sentry SDK, zero automatic telemetry). Reports carry the description, optional email, user attachments, dashboard URL/UA/viewport, scrubbed config/diagnostics (omitting MQTT address/login, theme, layout and active print filename) and both engine/UI log tails. `report.bundle` zips the exact same scrubbed files for local inspection or GitHub issues.
 
 ## Logging
 
-One setup ([`engine/logs.py`](../printguard/engine/logs.py)) serves the container and the
-desktop app. Entry points call it once and records flow to stdout for `docker logs`, to a rotating file where
-no console exists, since the desktop app sets `LOG_FILE` in its data directory, and into a
-bounded in-memory tail of 400 lines. The desktop app's window is a separate process, and its
-records come back over a queue to be written by the same handlers. The formatter on all three
-runs every line, traceback included, through the scrubber events use, so a stored credential
-an exception quotes is redacted whichever module logged it.
-
-Alert, warning and error events are logged as they broadcast, so the tail
-carries the same timeline the UI shows plus the lifecycle around it, so boot, camera attach
-and drop, resource registration, printer actions, and API and socket denials. Device events
-log at DEBUG, so they are absent at the default `INFO`. Uvicorn runs without
-its own log config so its records land in the same handlers. The UI keeps its own ring
-([`web/src/log.ts`](../web/src/log.ts)) of boot milestones, socket drops, toasts, console
-warnings and errors, and uncaught exceptions.
-
-Bug reports attach both tails, scrubbed of every configured credential value, and the same
-pair can be downloaded as a zip from the report dialog. `LOG_LEVEL=DEBUG` adds command
-traces, device events and exception tracebacks.
+[`engine/logs.py`](../printguard/engine/logs.py) configures one shared logger for Docker and desktop apps (writing to stdout, a 2 MB × 3 rotating `LOG_FILE` on desktop, and a 400-line in-memory ring buffer; desktop webview logs forward over a queue). Every formatted line and traceback runs through the credential scrubber. Alerts, warnings, errors and lifecycle milestones log at `INFO`; `device` updates, manual actions and camera disconnects log at `DEBUG`. Uvicorn shares the same handlers. The frontend keeps a matching ring buffer in [`web/src/log.ts`](../web/src/log.ts).
 
 ## Configuration
 
-Everything a user changes is a setting in the dashboard, saved in `state.json`. The variables a
-deployment sets are in [deployment](deployment.md#environment-variables). These are the rest,
-for development and packaging.
+User settings live in `state.json`, and deployment variables are in [Deployment](deployment.md#environment-variables). These remaining environment variables are for development, packaging and testing:
 
-| Variable | Does | Default |
+| Variable | Purpose | Default |
 |---|---|---|
-| `MODEL_DIR` | The model, its metadata and prototypes | `models/` |
-| `STATIC_DIR` | The built dashboard the hub serves | `web/dist` |
-| `LOG_FILE` | A rotating log file, 2 MB with two backups | None, and `printguard.log` in the desktop app's data directory |
-| `MEDIAMTX_BINARY` | The MediaMTX binary the hub supervises, 1.15.4 or newer. The hub starts it with a random login for its control API, which `mediamtx.yml` grants to nobody. Unset, the hub expects one already running | Unset |
-| `MEDIAMTX_CONFIG` | The config that binary starts with. The hub adds its API login as the second entry of `authInternalUsers`, so a config of your own has to declare exactly one user there, as `mediamtx.yml` does. A second one would be overwritten | `mediamtx.yml` |
-| `MEDIAMTX_API`, `MEDIAMTX_RTSP`, `MEDIAMTX_HLS` | Where MediaMTX's control API, RTSP and HLS listeners are. If a MediaMTX you run yourself wants a login for its API, put it in the URL as `http://user:pass@host:9997` | `http://localhost:9997`, `rtsp://localhost:8554`, `http://localhost:8888` |
-| `UPDATE_ASSET` | The release asset this deployment updates with. Setting it marks the hub as the desktop app | Unset, and the platform's installer in the desktop app |
-| `PRINTGUARD_VARIANT` | The image variant suffix reported in `host`, set from the image build arg | Empty |
-| `APP_ICON` | The icon on native notifications, set by the Windows desktop app | Unset |
-| `PRINTGUARD_DEBUG_PORT` | Opens the Windows desktop window to the DevTools protocol, which is how CI drives it | Unset |
-| `MEDIAMTX_BUNDLE`, `PRINTGUARD_ICON` | The binary and icon `printguard.spec` bundles, exported by `build.sh` | Set by the build |
-| `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | Sign and notarise the macOS build | Unset, giving an unsigned build |
-| `PRINTGUARD_URL` | The running hub the launch tests drive. Unset, Playwright starts the Vite dev server | Unset |
-| `PRINTGUARD_CAMERA_HOST` | The host the hub under test reaches the launch tests' fake camera on | `127.0.0.1` |
-| `PRINTGUARD_CDP`, `PRINTGUARD_LOG` | The desktop window's DevTools endpoint and the app's log file, for the launch tests | Unset |
+| `MODEL_DIR` | Directory containing per-model subfolders | `models/` |
+| `STATIC_DIR` | Built frontend directory | `web/dist` |
+| `MEDIAMTX_BINARY` | MediaMTX binary (`>= 1.19.0`) supervised by the hub with random per-boot API/read credentials (unset = use external MediaMTX) | Unset |
+| `MEDIAMTX_CONFIG` | MediaMTX config file (hub appends its login as the 2nd `authInternalUsers` entry, so custom configs must define exactly 1 entry there) | `mediamtx.yml` |
+| `MEDIAMTX_API`, `MEDIAMTX_RTSP`, `MEDIAMTX_HLS` | MediaMTX endpoints (external MediaMTX using `mediamtx.yml` needs a user with `api` + `read` credentials embedded in all three URLs; logins are scrubbed from logs/reports) | `http://localhost:9997`, `rtsp://localhost:8554`, `http://localhost:8888` |
+| `UPDATE_ASSET` | Release installer asset name (marks hub as desktop app) | Unset (set in desktop builds) |
+| `PRINTGUARD_VARIANT` | Image variant suffix appended to `host` | Empty |
+| `APP_ICON` | Native notification icon path (Windows desktop app) | Unset |
+| `PRINTGUARD_DEBUG_PORT` | Exposes WebView2 DevTools port for Windows launch tests | Unset |
+| `PRINTGUARD_UPDATE_FEED` | Folder holding a Velopack feed the desktop app updates from instead of GitHub releases, for CI's upgrade test | Unset |
+| `MEDIAMTX_BUNDLE`, `PRINTGUARD_ICON` | Exported by `packaging/build.sh` for PyInstaller | Set by build |
+| `APPLE_SIGNING_IDENTITY`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | macOS signing (`build.sh`) and notarisation (`notarise.sh`) | Unset |
+| `PRINTGUARD_URL`, `PW_PORT`, `PRINTGUARD_CAMERA_HOST`, `PRINTGUARD_CDP`, `PRINTGUARD_LOG`, `PRINTGUARD_SEEDED` | Launch and upgrade test harness settings (`PRINTGUARD_SEEDED` is the file the upgrade seed writes and its check reads) | `PW_PORT=4180`, `PRINTGUARD_CAMERA_HOST=127.0.0.1` |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | R2 credentials for `feedback-worker/pull.py` | Unset |
 
 ## Repository layout
 
 ```
 printguard/
-  engine/            the engine - every decision, with its own logic doing no I/O outside Platform
-    engine.py        the command handlers, events, state snapshot and background loops
-    platform.py      the Platform, FrameSource, FileStore and PluginRuntime protocols
-    registry.py      registered resources: cameras, printers, prints, tokens and plugins
-    bounds.py        the one clamp every sanitiser uses, refusing NaN and Infinity
-    appearance.py    the shape of the theme, custom themes, glass and layout the dashboard saves
-    cameras.py       camera settings: defaults, clamps and WebRTC URL detection
-    monitors.py      monitor config: a camera + printer pairing and its thresholds
-    printers.py      registered-printer (integration connection) validation
-    prints.py        print library records: formats, names and which printers a file may go to
-    gcode.py         what a sliced file says about itself: estimates, printer model, preview
-    scheduler.py     fair allocation of inference across cameras
-    vision.py        image transform, preprocessing, prototype classification and the defect score
-    history.py       per-monitor risk buckets and the alert log, in memory
-    reviews.py       the frames kept from each watched print, and which ones are worth keeping
-    feedback.py      uploads a reviewed print's frames to the training inbox
-    watchdog.py      defect response: streaks, printer actions, notifications, health
-    tokens.py        scoped API tokens
-    updates.py       GitHub release check and changelog history
-    reports.py       anonymous bug report and downloadable diagnostics bundle
-    logs.py          the one logging setup and the in-memory tail
-    plugins.py       plugin sourcing, hash pinning and the permission table (never executes)
-    oauth.py         a plugin's sign-in to a service, by authorisation code with PKCE
-    sockets.py       WebSockets held open for plugins
-    urls.py          URL match patterns, the scope of a plugin's network grant
-    integrations/    printer service adapters (OctoPrint, Klipper, Elegoo, PrusaLink, Bambu Lab)
-    notifiers/       alert channel adapters (ntfy, Pushover, Telegram, Discord, native desktop)
-    adapters.py      shared adapter contract (id, label, docs_url, JSON-schema config)
-  server/            hub platform: FastAPI, bundled MediaMTX (child process), LiteRT / ONNX Runtime, PyAV
-    app.py           the FastAPI app: engine socket, publish socket, HLS proxy, plugin routes and gate
-    platform.py      the hub's Platform: capture, MediaMTX, httpx, the state file and the file store
-    inference.py     LiteRT and ONNX Runtime selection and the worker benchmark
-    events.py        the per-socket queue that conflates state and result events
-    publish.py       pushes browser recordings and MJPEG sources into MediaMTX over RTSP
-    api.py           REST API (/api/v1) over the engine protocol, scoped by token
-    mcp.py           MCP server for agents, derived from the REST API
-    prints.py        print library uploads and downloads, shared by the dashboard and the REST API
-    mqtt.py          Home Assistant MQTT bridge (device discovery + two-way control)
-    plugins.py       plugin worker sandbox: QuickJS in WebAssembly, under wasmtime
-    runtime/         the vendored quickjs-ng WASI build the sandbox runs
-    mediamtx.py      MediaMTX control client and supervisor for the bundled binary
-    bambu_camera.py  Bambu A1/P1 chamber-camera reader (proprietary port-6000 protocol)
-    desktop.py       macOS and Windows tray app around the hub
-web/                 React + Tailwind UI (presentation only)
-  src/               the dashboard: the store, the engine socket and the components
-  public/            plugin-sandbox.html and plugin-panel.html, the opaque-origin frames a plugin runs in
-  site/              the landing page published to GitHub Pages
-  launch/            Playwright run from camera to alert against a running build
-  tests/             Playwright tests of the browser plugin sandbox, the dashboard and README rendering
-  screenshots/       renders docs/assets from fake data
-  scripts/           the plugin linter
-feedback-worker/     the Cloudflare Worker and R2 inbox that take training frames, and the script that empties it
-plugins/             first-party plugins and the hash-pinned catalogue they are verified by
-models/              TFLite and ONNX encoders, normalisation metadata, class prototypes
-tests/               engine simulation, adapter contracts, the hub and the plugin sandbox (pytest)
-packaging/           the desktop app build: PyInstaller spec and its entry script, build script, macOS entitlements and the Windows app config
-templates/           the Unraid container template
-docs/                these pages and their screenshots
-Dockerfile           the image, with MediaMTX and the built dashboard inside
-mediamtx.yml         the config the bundled MediaMTX starts with
+  engine/            core engine (all decisions, no direct I/O outside Platform)
+    engine.py        command handlers, events, state snapshot and background loops
+    platform.py      Platform, FrameSource, FileStore and PluginRuntime protocols
+    registry.py      cameras, printers, prints, tokens and plugins registries
+    bounds.py        numeric clamping (rejects NaN, Infinity, strings and booleans)
+    settings.py      settings validation on updates and startup
+    appearance.py    theme, custom themes, glass and layout state
+    cameras.py       camera defaults, clamping and WebRTC URL helpers
+    monitors.py      monitor config and watching/standby gating
+    printers.py      printer validation, heater limits and preheat presets
+    prints.py        print library metadata, format checks and tagging
+    gcode.py         G-code / bgcode / 3mf metadata, thumbnails and temperature shifting
+    scheduler.py     max-min fair inference scheduler
+    vision.py        image transforms, preprocessing, square tiling and scoring
+    history.py       in-memory risk buckets and alert log
+    reviews.py       per-print frame selection and recording index
+    feedback.py      background uploader for reviewed training frames
+    watchdog.py      streaks, printer pause/cancel retries, notifications and health checks
+    tokens.py        scoped bearer token hashing and verification
+    credentials.py   secret redaction and merge-back on config edits
+    updates.py       GitHub release checks and changelog fetching
+    reports.py       anonymous bug reports and diagnostics zip builder
+    logs.py          unified scrubbed logging and in-memory ring buffer
+    plugins.py       plugin fetching, manifest validation, hash pinning and permissions
+    oauth.py         PKCE OAuth flow for plugins
+    sockets.py       managed WebSockets for plugins
+    urls.py          browser-extension-style URL match patterns
+    integrations/    printer adapters (OctoPrint, Klipper, Creality, Elegoo, FlashForge, PrusaLink, Bambu Lab, Ultimaker)
+    notifiers/       alert adapters (ntfy, Pushover, Telegram, Discord, native desktop)
+    adapters.py      shared adapter base contract
+  server/            hub runtime (FastAPI, MediaMTX, LiteRT/ONNX Runtime, PyAV, QuickJS)
+    app.py           FastAPI routes, WebSockets, HLS proxy, host/origin and plugin middleware
+    platform.py      hub Platform implementation
+    public_network.py DNS-pinning public-only client for plugins without net:local
+    inference.py     model loading, runtime selection and worker benchmarking
+    events.py        per-WebSocket event queue with state/result conflation
+    publish.py       RTSP publisher for browser, MJPEG, USB and Bambu feeds
+    state_file.py    atomic background state persistence and corruption recovery
+    api.py           scoped REST API (/api/v1)
+    mcp.py           MCP server derived from REST routes + image tools
+    prints.py        streaming print library uploads and downloads
+    mqtt.py          Home Assistant MQTT discovery bridge
+    plugins.py       QuickJS WASI worker sandbox via wasmtime
+    runtime/         vendored quickjs-ng WASI binary
+    mediamtx.py      MediaMTX client and child-process supervisor
+    bambu_camera.py  Bambu A1/P1 port-6000 chamber camera reader
+    desktop.py       macOS and Windows system-tray desktop wrapper
+web/                 React + Tailwind dashboard (presentation only)
+  src/               store, WebSocket client, router and UI components
+  public/            plugin-sandbox.html, plugin-panel.html, guide screenshots and icons
+  launch/            end-to-end Playwright launch and upgrade tests
+  tests/             Playwright tests for sandbox, dashboard, a11y and Markdown rendering
+  screenshots/       Playwright screenshot generator for docs/assets
+  scripts/           static plugin permission linter
+feedback-worker/     Cloudflare Worker + R2 training inbox and pull script
+plugins/             official plugins, catalogue.json, plugin.d.ts, schema.py and pin.py
+models/              legacy/, light/ and standard/ TFLite + ONNX models, metadata and the weights licence
+tests/               pytest suite (engine simulation, adapters, hub, plugin sandbox) and saved_states/ from earlier releases
+packaging/           PyInstaller spec, build.sh (PyInstaller, then Velopack's vpk), notarise.sh, macOS entitlements, Windows config and the SignPath artifact configuration
+templates/           Unraid Community Applications template
+ca_profile.xml       Unraid Community Applications maintainer profile
+docs/                documentation pages and generated screenshots
+.github/workflows/   CI, release automation and issue lifecycle workflows
+.github/actions/     SignPath signing, shared by CI and the release
+Dockerfile           multi-stage production image with MediaMTX and built UI
+docker-compose.yaml  default Docker Compose setup
+mediamtx.yml         bundled MediaMTX config
+pyproject.toml       package metadata, dependencies and single version source
+LICENSE.md           GPL-2.0 licence
+THIRD_PARTY_NOTICES.md bundled third-party notices
 ```
-
-## The website
-
-[oliverbravery.github.io/PrintGuard](https://oliverbravery.github.io/PrintGuard/) is the landing
-page in [`web/site`](../web/site), a second Vite root that shares the dashboard's stylesheet
-and takes its screenshots from `docs/assets`. The release workflow builds it with
-`npm run site:build` and publishes `web/dist-site` to GitHub Pages. The hub never serves it.

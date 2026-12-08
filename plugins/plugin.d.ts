@@ -2,6 +2,9 @@ declare global {
   /** Colour a `chip` node is drawn in. */
   type PluginChipTone = "ok" | "warn" | "bad" | "accent";
 
+  /** An icon a `button` can show in place of its label, drawn with the dashboard's own icons. */
+  type PluginButtonIcon = "play" | "pause" | "stop" | "previous" | "next" | "refresh";
+
   /** One note in a sound, played with a fast attack and a decay to silence. */
   interface PluginTone {
     /** Pitch in hertz, 20 to 12000. */
@@ -39,8 +42,18 @@ declare global {
     | { type: "input"; value?: string; label?: string; action: string; kind?: "text" | "number"; placeholder?: string; secret?: boolean }
     /** A switch, handed `true` or `false` as the arg. */
     | { type: "toggle"; on?: boolean; label?: string; action: string }
-    /** Calls your `action` handler with `action` as the name and `arg` as given. */
-    | { type: "button"; label: string; action: string; arg?: unknown }
+    /**
+     * Calls your `action` handler with `action` as the name and `arg` as given.
+     * With an `icon` it shows the icon, and `label` is what a screen reader says.
+     */
+    | { type: "button"; label: string; action: string; arg?: unknown; icon?: PluginButtonIcon; disabled?: boolean }
+    /**
+     * Your panel's row, drawn like a monitor's. `image` sits where a camera's frame
+     * would, as an image you shipped named as it is in `assets`, or a base64 `data:`
+     * URL of a PNG, JPEG, WebP or GIF. `actions` are drawn at the end of the row.
+     * It only counts as the whole view, so one inside another node is dropped.
+     */
+    | { type: "item"; title: string; description?: string; image?: string; actions?: (PluginNode | null | false | undefined)[] }
     /** Calls your `action` handler with the chosen option's value as the arg. Its `label` is drawn above it. */
     | { type: "select"; value?: string; label?: string; action: string; options: { value: string; label: string }[] };
 
@@ -52,15 +65,20 @@ declare global {
     camera_id: string;
     /** Empty when no printer is bound. */
     printer_id: string;
+    /** Auto-detect, which follows the printer, or with no printer bound whether the monitor watches. */
     enabled: boolean;
-    /** Whether inference is actually running, which a printer that is not printing stands down. */
+    /** True or false while detection was started or stopped by hand, until the print moves on. Null otherwise. */
+    override: boolean | null;
+    /** Whether detection is on and the printer is printing, which `override` sets by hand. */
+    detecting: boolean;
+    /** Whether inference is actually running, meaning detecting with a camera. */
     watching: boolean;
     /** The score a frame must reach to count as a defect, 0 to 1. */
     threshold: number;
     /** The last score, or null before the first one. */
     result: { ts: number; score: number } | null;
-    /** The alert in force, or null when nothing is wrong. */
-    alert: { ts: number; score: number; action: string } | null;
+    /** The alert in force, absent until the monitor's first alert and null once one has cleared. */
+    alert?: { ts: number; score: number; action: string } | null;
   }
 
   /** A camera, as `state:read` allows you to see it. */
@@ -74,7 +92,7 @@ declare global {
     /** Whether a monitor is using it. */
     in_use: boolean;
     max_fps: number;
-    /** What inference is managing, against the monitor's target. */
+    /** The rate of completed inferences on this camera, a second. */
     achieved_fps: number;
   }
 
@@ -97,7 +115,7 @@ declare global {
 
   /** What a printer's service last reported. */
   interface PluginDeviceState {
-    /** `printing`, `paused`, `idle`, `error`, `offline` or `unknown`. */
+    /** `printing`, `preparing`, `paused`, `idle`, `error`, `offline` or `unknown`. */
     status: string;
     /** Job completion, 0 to 100. */
     progress: number;
@@ -107,6 +125,12 @@ declare global {
     /** Null where the printer has no such heater, or is not reporting it. */
     nozzle: PluginHeater | null;
     bed: PluginHeater | null;
+    /**
+     * How the last print ended, while the service still says so: `finished`,
+     * `cancelled` or `error`. A printer in error always has `error`, and the
+     * value is null where the service does not say.
+     */
+    outcome: "finished" | "cancelled" | "error" | null;
   }
 
   /**
@@ -122,7 +146,7 @@ declare global {
     printers?: PluginPrinter[];
   }
 
-  /** The events a worker can hook, and what each one carries. */
+  /** The events `plugin.js` and `worker.js` can hook, and what each one carries. */
   interface PluginEvents {
     /** The answer to one of your own `ctx.http` calls, carrying the `tag` you named it with. */
     http: { event: "http"; tag: string; status: number; body: unknown };
@@ -141,9 +165,37 @@ declare global {
       event: "history";
       monitor_id: string;
       now: number;
-      buckets: { t: number; n: number; sum: number; min: number; max: number; defects: number }[];
+      /** One per minute with a reading in it, oldest first. */
+      buckets: {
+        /** The minute's start, in seconds since the epoch. */
+        t: number;
+        /** How many frames were scored in it. */
+        n: number;
+        sum: number;
+        min: number;
+        max: number;
+        /** How many of them reached the threshold. */
+        defects: number;
+        /** Seconds of it the monitor was watching, never more than 60. */
+        watched: number;
+      }[];
       alerts: { ts: number; score: number; action: string }[];
-      stats: { current: number; avg: number; min: number; max: number; inferences: number; defect_frames: number };
+      stats: {
+        current: number;
+        avg: number;
+        min: number;
+        max: number;
+        inferences: number;
+        defect_frames: number;
+        /** `defect_frames` as a percentage of `inferences`, to one decimal place. */
+        defect_pct: number;
+        /** How many alerts fired. */
+        alerts: number;
+        /** Whole minutes the readings spanned, with gaps over 30 seconds left out. */
+        watch_min: number;
+        /** How many alert snapshots are kept. */
+        snaps: number;
+      };
     };
     /** Every inference on a watched monitor, capped at 5 a second per monitor, before any threshold or streak logic. Needs `state:read`. */
     result: { event: "result"; monitor_id: string; camera_id: string; score: number; prediction: "failure" | "success"; margin: number; ms: number; ts: number };
@@ -168,7 +220,7 @@ declare global {
     query: Record<string, string>;
     /** Cookie, authorization, accept, content-type, x-forwarded-for and user-agent, where present. */
     headers: Record<string, string>;
-    /** Null for a request without one, and capped at 64 KB. */
+    /** Capped at 64 KB and empty for a request without one. Null when a gate is being asked. */
     body: string | null;
   }
 
@@ -206,7 +258,7 @@ declare global {
     /**
      * Makes an HTTP request for you. Needs `net` and a URL your patterns cover.
      * The answer arrives as an `http` event under the same `tag`. A redirect is
-     * not followed, so its 3xx status is the answer.
+     * not followed, so its 3xx status is the answer. A `Host` header is refused.
      */
     http(request: { method?: string; url: string; headers?: Record<string, string>; json?: unknown; tag?: string }): void;
     /** Opens a WebSocket PrintGuard holds for you, answering on `tag`. Needs `net` and a `ws` or `wss` pattern covering the URL. */
@@ -242,25 +294,25 @@ declare global {
   }
 
   /**
-   * Registers what your plugin does. `render` and `action` are the panel half
-   * in `plugin.js`, the rest are the worker half in `worker.js`.
+   * Registers what your plugin does. `render` and `action` are for `plugin.js`
+   * alone, `route` and `gate` for `worker.js` alone, and `on` and `serve` work in either.
    */
   interface PluginApi {
     /**
      * Draws the view, again on every state change and after every action, so
-     * keep it a plain function of `ctx`. On the `monitor` surface it is called
-     * once more per monitor, with `ctx.target` naming which.
+     * keep it a plain function of `ctx`. On the `monitor` and `settings` surfaces it is
+     * called once more per monitor, with `ctx.target` naming which.
      */
     render(view: (ctx: PluginContext) => PluginNode | null): void;
     /** Handles a press or a choice, named by the node's `action` and given its `arg`. */
     action(handler: (name: string, arg: any, ctx: PluginContext) => void): void;
-    /** Wakes the worker on an engine event. Name it in the manifest's `events` too, or it never fires. */
+    /** Hooks an engine event, in `plugin.js` or `worker.js`. Name it in the manifest's `events` too, or it never fires. */
     on<K extends keyof PluginEvents>(event: K, handler: (event: PluginEvents[K], ctx: PluginContext) => void): void;
     /** Answers everything under `/plugins/<id>/` on the hub. Needs `routes`, and pages are served into a sandboxed origin. */
     route(handler: (request: PluginRequest, ctx: PluginContext) => PluginResponse): void;
     /** Approves or refuses every other request to the hub. Needs `gate`, and anything but `true` refuses. */
     gate(handler: (request: PluginRequest, ctx: PluginContext) => boolean): void;
-    /** Answers another plugin asking on one of the channels your manifest offers. Needs `link:provide`. */
+    /** Answers another plugin asking on one of the channels your manifest offers, from `plugin.js` or `worker.js`. Needs `link:provide`. */
     serve(handler: (request: PluginEvents["call"], ctx: PluginContext) => unknown): void;
   }
 
@@ -275,12 +327,24 @@ declare global {
   interface PluginPanel extends Omit<PluginContext, "target" | "surface" | "assets"> {
     /** The dashboard's theme, the same custom properties it sets on its own `:root`. */
     theme: Record<string, string>;
-    /** Called once the panel is drawn, then on every state change and every event you named. */
-    on<K extends keyof PluginEvents | "ready" | "state">(
+    /** The names of the secrets your plugin holds, never their values. `oauth` is there once the user has signed in. */
+    secrets: string[];
+    /**
+     * Called once the panel is drawn, then on every state change and every event you named.
+     * `action` is a press on a node your `view` drew.
+     */
+    on<K extends keyof PluginEvents | "ready" | "state" | "action">(
       event: K,
-      handler: (event: K extends keyof PluginEvents ? PluginEvents[K] : PluginState) => void,
+      handler: (
+        event: K extends keyof PluginEvents ? PluginEvents[K] : K extends "action" ? { event: "action"; name: string; arg: unknown } : PluginState,
+      ) => void,
     ): void;
-    /** A URL for a file you shipped, good inside this panel and nowhere else. Point an `img` or a `video` at it. */
+    /**
+     * Hands the dashboard a node tree to draw in place of this page, such as an
+     * `item`. Your script keeps running out of sight.
+     */
+    view(tree: PluginNode | null): void;
+    /** A URL for a file you shipped, good inside this panel and nowhere else. Point an `img` at it. Audio and video play only if the plugin was granted `sound`. */
     asset(name: string): string;
   }
 

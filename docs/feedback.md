@@ -6,109 +6,108 @@
 
 </div>
 
-PrintGuard keeps a few frames from each print on your hub. When a print ends you can label them
-and send them to me, and I use them to train the detection model on more printers, cameras and
-lighting than the public datasets cover. Nothing is sent unless you review a print and press
-Send.
+PrintGuard keeps a handful of frames locally on your hub from each print. Once a print finishes, you can look through them, flag any frames where something went wrong and send them to me so I can keep improving the detection models across real printers, cameras and lighting. The 3.0 models were trained entirely on community frames like these (you can read how they were trained in [this blog post](https://oliverbravery.uk/blog/rebuilding-printguards-brain)). It's completely opt-in: nothing ever leaves your hub unless you review a print and click **Send**.
 
 - [What's kept on your hub](#whats-kept-on-your-hub)
 - [Reviewing a print](#reviewing-a-print)
 - [What's sent](#whats-sent)
 - [Limits](#limits)
 - [Having your frames deleted](#having-your-frames-deleted)
-- [Switching it off](#switching-it-off)
+- [Storage settings](#storage-settings)
 
 ## What's kept on your hub
 
-| Frames | How many per print |
+| Frame type | Kept per print |
 |---|---|
-| The frame that fired each alert | The last 40 |
-| The highest scoring frames that didn't alert | 5 |
-| Ordinary frames spread evenly over the print | Up to 19, starting at one a minute |
+| Frames that triggered a defect alert | Up to the last 40 |
+| The frames in a row that built up to an alert | All of them for the first alert of each streak, up to 60, dropping the oldest alert's first |
+| Spikes, the highest-scoring frames at or over the alert threshold that didn't trigger an alert (at least a minute apart) | Up to 5 |
+| Near misses, the highest-scoring frames that stayed below the alert threshold (at least a minute apart) | Up to 5 |
+| Regular frames spread evenly across the print | Up to 19, starting at one per minute |
 
-Frames are scaled to 512px and stored in the hub's data directory, so they survive a restart.
-The hub keeps the last 20 prints or 200 MB and drops the oldest first. The alert frames are the
-ones the risk history shows under **Risky moments**.
+Regular frames and near misses start once a linked printer reports it's printing and past 0%, so the empty bed while it heats and levels isn't kept. Monitors without a printer, or whose printer hasn't answered yet, start straight away. Each kept frame also notes what was true when it was scored, which is listed under [What's sent](#whats-sent).
 
-A print ends when its printer reports idle or an error, or when you switch its monitor off, so a
-paused print stays open. A monitor
-with no printer has no way to know a print ended, so it closes one every 24 hours.
+Frames are saved exactly as the model saw them (after rotation, crop and brightness/contrast/sharpness adjustments), and anything larger than 512px on its shorter side is scaled down to 512px. Everything is stored inside the hub's data directory, so it survives restarts. Across all monitors, the hub keeps the last 20 prints or 200 MB (whichever hits first), pruning the oldest finished prints first. Any print currently queued to send is kept until it finishes uploading or you cancel it, and doesn't count against the 20-print cap. Alert frames are the same snapshots shown under **Risky moments** on the history page. Deleting a monitor removes all saved prints belonging to it, including any waiting to be reviewed or sent.
+
+PrintGuard also records one frame every 5 seconds during a print so you can scrub through the whole job during review and pull in moments PrintGuard didn't pick automatically. An 8-hour print takes around 100 MB. Recordings are deleted automatically once you send or ignore the print, or after 7 days (you can change that to 3 or 14 days, or turn recordings off entirely). Total recording storage is capped at 2 GB, dropping the oldest first. When you press **Send**, the recorded frames that go with your chosen frames are copied at 320px first, since the recording is deleted then.
+
+Each print also keeps a score trace whether recordings are on or off. For every 5 seconds it notes the highest risk score, how many frames were scored and how many were at or over the alert threshold, with the printer's status and progress. An 8-hour print's trace is around 200 KB, and it's deleted once the print is sent, ignored or pruned.
+
+A print opens as soon as its monitor starts watching, even before the linked printer has answered, and losing contact with the printer doesn't close it. It closes when the printer reports idle or an error, or when you stop detection (a paused print stays open in case you rescue and resume it). Detection started by hand before a print counts as part of that print. Monitors without a linked printer have no way of knowing when a print ends, so they roll over once every 24 hours.
 
 ## Reviewing a print
 
-When a print ends its monitor shows a button to review the frames from the last print. Older prints are
-listed under **Prints** on the monitor's detailed history page. A print with no frames kept
-isn't offered for review.
+Open a monitor's **Review** tab to see its finished prints, newest first, with unreviewed ones marked. Click a print to see its kept frames next to the recording scrubber (prints with zero saved frames aren't listed).
 
-![The review sheet with a failed print's frames labelled good, failure and real failure](assets/review.png)
+![The review page with a failed print's frames labelled good, failure and real failure beside the recording](assets/review.png)
 
-1. Answer whether the print finished fine.
-2. Press any frame to change its label. An alert frame is a real failure or a false alarm, and
-   any other frame is good or a failure.
-3. Use the × on a frame to leave it out, and **Undo** to put it back.
-4. Add your printer model if you like, then press **Send**.
+1. Click the flag icon on any frame where something went wrong. On an alert frame or one that built up to it (shown as "2 of 3" and so on), flagging marks it as a **Real failure** and leaving it unflagged marks it as a **False alarm**. Flagging an alert flags the frames that built up to it too, and you can unflag any of them on their own. On any other frame, flagging marks it as a **Failure**.
+2. Click `×` on any frame you'd rather not share, or hit **Clear all** if you only want to pick a few specific frames from the recording.
+3. Scrub through the recording on the left and click **Add as good** or **Add as failure** to include frames PrintGuard didn't automatically pick. Tick marks on the slider show where alerts and picked frames sit.
+4. Click **Send**. You can send up to 60 frames a day, and the counter above the grid keeps track of how many you've selected.
+
+Under each frame are the recorded frames that go with it, from about 15 and 60 seconds earlier. Leaving a frame out also drops any of these from within 15 seconds of it.
+
+Clicking **Ignore** deletes the print's saved frames and recording from your hub (showing you how much disk space it'll free first) and removes its alert snapshots from risk history.
 
 ## What's sent
 
-- The frames you kept, with the label you gave each one.
-- Each frame's risk score, time and which of the three kinds above it is.
+When you press **Send**, PrintGuard uploads:
+
+- The frames you chose to keep, along with your labels.
+- Up to two frames from the recording with each frame, except those that built up to an alert, the nearest to 15 and 60 seconds before it and how many seconds earlier each was. They're 320px on their shorter side, carry no label and never come from before a pause or from within 15 seconds of a frame you left out.
+- With the first frame, the print's score trace described under [What's kept on your hub](#whats-kept-on-your-hub), plus the alert settings and model and the IDs of the alert frames you sent. A long print's trace uses wider buckets to stay under 32 KB.
+- Each frame's risk score, timestamp and kind (alert, built up to an alert, spike, near miss, regular, or added from the recording).
+- The detection model and runtime that scored each frame, how many frames in a row had scored at or over the threshold, the printer's status and progress at the time, and whether the camera has a crop (so the frame was scored square by square).
+- The monitor's alert threshold, frames in a row, cooldown and defect action when each frame was scored. Frames added from the recording only have a score and timestamp, so they go with the monitor's settings at the time of sending and without the rest of the line above.
+- For an alert, what PrintGuard did to the printer and, after a pause, whether the print was resumed. Frames that built up to an alert carry that alert's ID.
+- How the print ended (finished, cancelled or an error), where the printer says. [Printers](printers.md#how-a-print-ended) lists what each one can tell.
 - A random ID for the print and for each frame.
-- The monitor's alert threshold.
-- The type of printer connection, such as `klipper`, and the printer model if you typed one.
-- The PrintGuard version.
-- A random ID for your hub, issued the first time you send.
+- The printer integration type (e.g. `klipper` or `none`), plus the printer model if you filled it in on the **Printers** page.
+- Your PrintGuard version.
+- A random hub ID generated the first time you send.
 
-No names, camera URLs or credentials are sent. Frames go to a private Cloudflare R2
-bucket in the EU through [a small Worker](../feedback-worker) you can read. I download them,
-re-encode them and delete them from the bucket, and anything I haven't collected is deleted
-after 30 days. They are used only to train PrintGuard's detection model.
+Anything PrintGuard doesn't know, such as the printer's status on a monitor without one, is left out. No monitor names, camera URLs or credentials are ever sent. Uploads go to a private Cloudflare R2 bucket in the EU through a small [Cloudflare Worker](../feedback-worker) whose code is right here in the repo for anyone to inspect. I download the frames, re-encode them so nothing but the raw pixels remains (discarding anything over 4096×4096 pixels) and delete them from the bucket. I keep the frame labels and upload timestamps, and anything I haven't pulled down is automatically deleted after 30 days. Everything sent is used purely to train PrintGuard's detection models. Those models stay free and open source under `AGPL-3.0-only` (see [models/LICENSE.md](../models/LICENSE.md)); paid commercial licences for closed-source use help fund hosting and development.
 
-Your hub doesn't send its address, but the Worker sees the public IP address every request
-comes from, as any server does. It uses it only for the per-network limit below.
+Your hub doesn't include your IP in the payload, though the Worker sees your public IP on the incoming HTTP request like any web server does. It only uses it to enforce the per-network daily limit below:
 
-| What the Worker holds | For how long | Why |
+| What the Worker stores | Retention | Purpose |
 |---|---|---|
-| A keyed hash of your IPv4 address, or of the /48 of your IPv6 address, with a count of today's frames and new hubs | Until 03:00 UTC the next day | The per-network daily limit |
-| Your hub ID with a count of today's frames, and the ID and size of each frame sent today | Until 03:00 UTC the next day | The per-hub daily limit, and counting a frame sent twice once |
+| A keyed hash of your IPv4 address (or `/48` prefix for IPv6), with counts of today's frames and new hubs | Until 03:00 UTC the next day | Per-network daily limit |
+| Your hub ID with today's frame count, plus IDs and sizes of frames sent today | Until 03:00 UTC the next day | Per-hub daily limit and deduplicating retries |
+| Your hub ID or IP hash with this minute's request count | 1 minute | Basic burst rate-limiting |
 
-The address itself is never stored, and the hash can't be turned back into one without the
-Worker's secret key. The Worker's request logs are switched off.
+Your raw IP address is never written to storage, the hash can't be reversed without the Worker's secret key, and the Worker keeps no logs or traces.
 
 ## Limits
 
-The inbox runs on Cloudflare's free tier, which has a fixed amount of room, so the Worker caps
-what it takes. A frame that hits a limit stays on your hub and sends by itself once the limit resets, unless
-20 newer prints or 200 MB push its print out first.
+Because I run the inbox on Cloudflare's free tier out of pocket, there are a few hard caps to keep storage and requests within budget. If a print hits a limit, the remaining frames stay queued on your hub and automatically retry once the limit resets (or after 6 hours if the inbox is full, closed or unreachable, or sooner if the Worker reports a reset time).
 
-| Limit | Value | What you see |
+| Limit | Cap | Message in the UI |
 |---|---|---|
-| One hub | 60 frames a day | "You've sent as many frames as one PrintGuard can in a day." |
-| One network | 120 frames a day, and 3 new hubs | "Your network has sent as many frames as it can today." |
-| Everyone | 1,000 frames a day | "PrintGuard has had all the frames it can take today." |
-| The inbox | 5 GB | "The inbox for training frames is full." |
-| One frame | 150 KB | Nothing. The hub shrinks the frame once and skips it if it's still too big |
+| Per hub | 60 frames a day | "You've sent as many frames as one PrintGuard can in a day." |
+| Per network | 120 frames a day, 3 new hubs | "Your network has sent as many frames as it can today." |
+| Global (everyone) | 1,000 frames a day | "PrintGuard has had all the frames it can take today." |
+| Total bucket size | 5 GB | "The inbox for training frames is full." The Worker re-measures the bucket at most once an hour, so it reopens within an hour after I pull frames down |
+| Single frame size | 150 KB | Silent. The hub shrinks the frame once and skips it if it's still over the cap |
+| Context frames | 2 per frame, 60 KB each | Silent. One over the cap is left out |
+| Score trace | 32 KB compressed | Silent. The hub widens its buckets until it fits |
+| Request rate | 100 frames/min per hub, 10 new hubs/min per network | Silent. The hub retries a minute later |
 
-Daily limits reset at midnight UTC, and the review sheet shows that time in your own time zone.
-A print that is waiting has **Try now** and **Cancel sending** on its sheet. A frame the hub
-skips isn't counted as sent, and sending a frame again doesn't count twice.
+A frame goes in one upload with its context frames and the trace, so it counts once towards the daily limits and at its full size towards the 5 GB cap. Daily counters reset at midnight UTC, and the review page shows that time converted to your local time zone. Queued prints have **Try now** and **Cancel sending** buttons on their review page. Skipped frames don't count as sent. If a frame gets uploaded twice, the Worker acknowledges it without storing a duplicate (keeping the labels from the first upload). A resend on the same day isn't counted again, but one on a later day counts towards that day's limit. If zero frames from a print could be sent, the print returns to waiting for review. The hub strips control characters from printer models, and the Worker rejects frames with control characters or RFC 2047 encoded words (like `=?utf-8?q?x?=`) in labels, incomplete JPEGs, or images larger than 4096×4096.
 
-The limit for everyone is shared, so a handful of busy networks can use it up for the day.
-Your frames wait on your hub until it resets.
+Since the 1,000-frame global daily cap is shared across all users, a few busy days can fill it up; your queued frames just sit safely on your hub and go out once it resets.
 
 ## Having your frames deleted
 
-Your hub ID is in **Settings**, under **Advanced**, once you've sent a print. Ask by
-[raising an issue on GitHub](https://github.com/oliverbravery/PrintGuard/issues/new) with that
-ID and I'll delete every frame sent under it. The ID is random and says nothing about you.
+Once you've sent at least one print, you'll find your hub ID under **Settings** -> **Storage**. If you ever want your frames removed, [open a GitHub issue](https://github.com/oliverbravery/PrintGuard/issues/new) with that ID and I'll delete everything sent under it. The ID is completely random and doesn't identify you.
 
-Your hub gets a new ID if I ever replace the key the inbox signs IDs with. Frames sent under the
-old ID can't be traced to your hub after that, so I couldn't find them to delete.
+One caveat: if I ever rotate the signing key the inbox uses for hub IDs, your hub will get a fresh ID on its next upload, and older frames from before the rotation can no longer be linked back to your hub to be deleted.
 
-## Switching it off
+## Storage settings
 
-Turn off **Ask me to review frames after a print** in **Settings**, under **Advanced**. The hub
-then keeps only alert frames, for the risk history, and never prompts.
+If you don't want to participate, switch off **Ask me to review frames after a print** during the first-run walkthrough or any time under **Settings** -> **Storage**. PrintGuard will then only keep alert snapshots for risk history and won't prompt you to review prints. That same tab shows every saved recording with its size and expiry date, lets you delete individual recordings or wipe them all, and lets you set how long recordings are kept.
 
-Switching it off also settles the prints the hub already holds. A print waiting for a review or
-waiting to send is dismissed, and every frame that isn't an alert is deleted from the hub. A
-print that is uploading stops after the frame it's on. Frames already sent stay in the inbox.
+![Storage in Settings, with the review switch, how long recordings are kept and the recording of each print](assets/settings-storage.png)
+
+Turning the review switch off also cleans up what's currently waiting on your hub: prints waiting for review or queued to send are dismissed, all non-alert frames are deleted, and an in-progress upload stops after the current frame. Frames that have already arrived in the inbox stay there. While it's off, nothing can be sent and **Send** stays disabled. If a file can't be deleted for some reason, PrintGuard logs a warning and still applies the setting.

@@ -12,9 +12,9 @@ export const TOKEN_GROUPS: { label: string; tokens: TokenMeta[] }[] = [
     label: "Surfaces",
     tokens: [
       { key: "ink0", label: "Page", cssVar: "--color-ink-0" },
-      { key: "ink1", label: "Panel", cssVar: "--color-ink-1" },
-      { key: "ink2", label: "Panel top", cssVar: "--color-ink-2" },
-      { key: "ink3", label: "Raised", cssVar: "--color-ink-3" },
+      { key: "ink1", label: "Band", cssVar: "--color-ink-1" },
+      { key: "ink2", label: "Field", cssVar: "--color-ink-2" },
+      { key: "ink3", label: "Selected", cssVar: "--color-ink-3" },
     ],
   },
   {
@@ -29,7 +29,7 @@ export const TOKEN_GROUPS: { label: string; tokens: TokenMeta[] }[] = [
     label: "Lines",
     tokens: [
       { key: "line0", label: "Hairline", cssVar: "--color-line-0" },
-      { key: "line1", label: "Border", cssVar: "--color-line-1" },
+      { key: "line1", label: "Control", cssVar: "--color-line-1" },
     ],
   },
   {
@@ -49,16 +49,16 @@ export type Palette = Record<ThemeTokenKey, string>;
 
 export const PALETTES: Record<ThemeBase, Palette> = {
   dark: {
-    ink0: "#0b0c0a", ink1: "#11130e", ink2: "#181b13", ink3: "#20241a",
-    line0: "#262b20", line1: "#39402f",
-    text0: "#eceee6", text1: "#a8af9c", text2: "#7e866d",
-    accent: "#ff4d00", ok: "#8ac926", warn: "#ffb000", bad: "#ff3b30",
+    ink0: "#090908", ink1: "#121210", ink2: "#0d0d0c", ink3: "#1a1b17",
+    line0: "#242620", line1: "#6d7166",
+    text0: "#f2f2ec", text1: "#b5b8ad", text2: "#92968a",
+    accent: "#ff5a14", ok: "#84d829", warn: "#f5b832", bad: "#ff5c52",
   },
   light: {
-    ink0: "#e7e8e0", ink1: "#f2f3ec", ink2: "#fbfcf6", ink3: "#dfe1d6",
-    line0: "#d3d5c8", line1: "#c2c5b4",
-    text0: "#1b1d16", text1: "#4a4f40", text2: "#646959",
-    accent: "#bc3809", ok: "#487212", warn: "#8d5d00", bad: "#c42920",
+    ink0: "#f6f5f0", ink1: "#ecebe4", ink2: "#fbfaf7", ink3: "#e5e3d9",
+    line0: "#d5d3c8", line1: "#6c6f64",
+    text0: "#111210", text1: "#454740", text2: "#5e6157",
+    accent: "#bd3000", ok: "#1f6316", warn: "#854c00", bad: "#b81d18",
   },
 };
 
@@ -67,9 +67,11 @@ export const GLASS = "glass";
 export const GLASS_DEFAULT: Glass = { opacity: 0, tone: 0 };
 const PREFERRED_MUTED = 0.85;
 const AA = 4.5;
+const STATUS_SHARE_TOWARDS_INK = 0.5;
 const BACKDROP_CELLS = 8;
 const SATURATION_HEADROOM = 0.05;
 const MEDIA = "(prefers-color-scheme: dark)";
+const STATUS_TOKENS = ["accent", "ok", "warn", "bad"] as const;
 
 interface Resolved {
   base: ThemeBase;
@@ -101,12 +103,20 @@ function mutedRatio(level: number, ink: number, alpha: number): number {
   return contrast(grey(ink * alpha + level * (1 - alpha)), grey(level));
 }
 
-function boundary(ink: number, alpha: number): number {
+function statusRatio(level: number, ink: number): number {
+  const palette = PALETTES[ink ? "dark" : "light"];
+  const surface = grey(level);
+  return Math.min(
+    ...STATUS_TOKENS.map((token) => contrast(luminance(channels(palette[token]).map((channel) => channel + (ink - channel) * STATUS_SHARE_TOWARDS_INK)), surface)),
+  );
+}
+
+function boundary(ink: number, ratioAt: (level: number) => number): number {
   let low = 0;
   let high = 1;
   for (let step = 0; step < 24; step += 1) {
     const mid = (low + high) / 2;
-    if ((mutedRatio(mid, ink, alpha) >= AA) === (ink < 0.5)) high = mid;
+    if ((ratioAt(mid) >= AA) === (ink < 0.5)) high = mid;
     else low = mid;
   }
   return ink < 0.5 ? high : low;
@@ -145,14 +155,13 @@ function legibleStatus(hex: string, level: number, ink: number): string {
   return `rgb(${towardsInk(low).map((channel) => settle(channel * 255)).join(" ")})`;
 }
 
-const STATUS_TOKENS = ["accent", "ok", "warn", "bad"] as const;
-
-const LIGHTEST_UNDER_WHITE_INK = boundary(1, 1);
-const DARKEST_UNDER_BLACK_INK = boundary(0, 1);
+const DARKEST_UNDER_BLACK_INK = boundary(0, (level) => mutedRatio(level, 0, 1));
+const LIGHTEST_UNDER_STATUS_COLOURS = boundary(1, (level) => statusRatio(level, 1));
+const DARKEST_UNDER_STATUS_COLOURS = boundary(0, (level) => statusRatio(level, 0));
 
 let cover: { lo: number; hi: number } | null = null;
 
-export function litGlass(tone: number): boolean {
+function litGlass(tone: number): boolean {
   return tone >= DARKEST_UNDER_BLACK_INK;
 }
 
@@ -167,11 +176,11 @@ function behindTheGlass(tone: number): { lo: number; hi: number } {
 function readableAt(tint: number, tone: number): boolean {
   const { lo, hi } = behindTheGlass(tone);
   return litGlass(tone)
-    ? tint * tone + (1 - tint) * lo >= DARKEST_UNDER_BLACK_INK
-    : tint * tone + (1 - tint) * hi <= LIGHTEST_UNDER_WHITE_INK;
+    ? tint * tone + (1 - tint) * lo >= DARKEST_UNDER_STATUS_COLOURS
+    : tint * tone + (1 - tint) * hi <= LIGHTEST_UNDER_STATUS_COLOURS;
 }
 
-export function clearestTint(tone: number): number {
+function clearestTint(tone: number): number {
   if (readableAt(0, tone)) return 0;
   let low = 0;
   let high = 1;
@@ -183,15 +192,16 @@ export function clearestTint(tone: number): number {
   return high;
 }
 
-export function glassMaterial({ opacity, tone }: Glass): { lit: boolean; vars: Record<string, string> } {
+function glassMaterial({ opacity, tone: chosenTone }: Glass): { lit: boolean; vars: Record<string, string> } {
+  const level = Math.round(chosenTone * 255);
+  const tone = level / 255;
   const lit = litGlass(tone);
   const floor = clearestTint(tone);
-  const settled = floor + opacity * (1 - floor);
+  const settled = Math.ceil((floor + opacity * (1 - floor)) * 1000) / 1000;
   const { lo, hi } = behindTheGlass(tone);
   const ink = lit ? 0 : 1;
   const hardest = settled * tone + (1 - settled) * (lit ? lo : hi);
-  const alpha = mutedAlpha(hardest, ink);
-  const level = Math.round(tone * 255);
+  const alpha = Math.ceil(mutedAlpha(hardest, ink) * 1000) / 1000;
   const inked = lit ? "0 0 0" : "255 255 255";
   const palette = PALETTES[lit ? "light" : "dark"];
   return {
@@ -226,12 +236,17 @@ async function coverRange(src: string): Promise<{ lo: number; hi: number }> {
   return { lo, hi };
 }
 
+let coverShown: string | null = null;
+
 export async function measureCover(src: string | null): Promise<void> {
-  cover = src ? await coverRange(src).catch(() => null) : null;
+  coverShown = src;
+  const measured = src ? await coverRange(src).catch(() => null) : null;
+  if (coverShown !== src) return;
+  cover = measured;
   applyTheme(current.themeId, current.themes, current.glass);
 }
 
-export function resolveTheme(themeId: string, themes: CustomTheme[], glass: Glass = GLASS_DEFAULT): Resolved {
+function resolveTheme(themeId: string, themes: CustomTheme[], glass: Glass = GLASS_DEFAULT): Resolved {
   const custom = themes.find((t) => t.id === themeId);
   if (custom) return { base: custom.base, colors: { ...PALETTES[custom.base], ...custom.colors } };
   if (themeId === "light" || themeId === "dark") return { base: themeId, colors: null };
@@ -239,7 +254,7 @@ export function resolveTheme(themeId: string, themes: CustomTheme[], glass: Glas
   return { base: window.matchMedia(MEDIA).matches ? "dark" : "light", colors: null };
 }
 
-const ON_ACCENT_INKS = ["#0b0c0a", "#f3f4ed"];
+const ON_ACCENT_INKS = ["#090908", "#ffffff"];
 
 function readableOn(hex: string): string {
   const accent = luminance(channels(hex));
@@ -249,6 +264,7 @@ function readableOn(hex: string): string {
 
 let current: { themeId: string; themes: CustomTheme[]; glass: Glass } = { themeId: "system", themes: [], glass: GLASS_DEFAULT };
 let previewing = false;
+let applied = "";
 
 export function beginPreview(): void {
   previewing = true;
@@ -260,6 +276,9 @@ export function endPreview(): void {
 export function applyTheme(themeId: string, themes: CustomTheme[], given?: Partial<Glass>, force = false): void {
   if (previewing && !force) return;
   const glass = { ...GLASS_DEFAULT, ...given };
+  const asked = JSON.stringify([themeId, themes, glass, cover, window.matchMedia(MEDIA).matches, previewing]);
+  if (asked === applied && !force) return;
+  applied = asked;
   current = { themeId, themes, glass };
   const { base, colors } = resolveTheme(themeId, themes, glass);
   const material = glassMaterial(glass).vars;
@@ -272,8 +291,11 @@ export function applyTheme(themeId: string, themes: CustomTheme[], given?: Parti
     if (colors) root.style.setProperty(t.cssVar, colors[t.key]);
     else root.style.removeProperty(t.cssVar);
   }
-  if (colors) root.style.setProperty("--color-on-accent", readableOn(colors.accent));
-  else root.style.removeProperty("--color-on-accent");
+  const inks = { "--color-on-accent": colors && readableOn(colors.accent), "--color-on-bad": colors && readableOn(colors.bad) };
+  for (const [name, ink] of Object.entries(inks)) {
+    if (ink) root.style.setProperty(name, ink);
+    else root.style.removeProperty(name);
+  }
   for (const [name, value] of Object.entries(material)) {
     if (glassy) root.style.setProperty(name, value);
     else root.style.removeProperty(name);
@@ -282,7 +304,7 @@ export function applyTheme(themeId: string, themes: CustomTheme[], given?: Parti
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", bg);
   if (previewing) return;
   const vars = colors
-    ? { ...Object.fromEntries(TOKENS.map((t) => [t.cssVar, colors[t.key]])), "--color-on-accent": readableOn(colors.accent) }
+    ? { ...Object.fromEntries(TOKENS.map((t) => [t.cssVar, colors[t.key]])), ...inks }
     : glassy
       ? material
       : null;

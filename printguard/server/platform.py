@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import json
 import logging
 import os
 import re
@@ -21,20 +20,25 @@ from functools import partial
 from importlib import metadata
 from pathlib import Path
 from typing import Any, AsyncIterable, Callable
+from urllib.parse import urlsplit
 
 import av
 import httpx
 import numpy as np
 import websockets
 from av.video.reformatter import VideoReformatter
-from ..engine import vision
-from ..engine.platform import Frame, Notice
-from ..engine.reports import scrub_url
+from ..engine import logs
+from ..engine.adapters import redirect_message
+from ..engine.platform import PLUGIN_HEADER, Frame, Notice, Redirects, Updater
+from ..engine.reports import scrub_url, url_secrets
 from .bambu_camera import open_bambu_jpeg_stream
+from .events import parse_json, require_finite
 from .inference import Inference
 from .mediamtx import MediaMTX, pull_source
 from .plugins import WasmPluginRuntime
+from .public_network import PublicOnlyTransport, connect_to_public
 from .publish import H264Push
+from .state_file import StateFile, prepare_data_directory
 
 FPS_SAMPLE_FRAMES = 25
 FPS_SAMPLE_S = 5.0
@@ -67,8 +71,17 @@ V4L2_CAPABILITY = "16x32s32xIII12x"
 """struct v4l2_capability in full, since the kernel writes all of it, unpacking
 only card, version, capabilities and device_caps."""
 
+CLASSIFY_MAX_PIXELS = 50_000_000
+"""Most pixels a supplied image may have: a few kilobytes of JPEG can describe a
+frame that decodes to gigabytes, and an 8K frame is 33 million."""
+
 SOCKET_TIMEOUT_S = 10.0
 SOCKET_MAX_BYTES = 256 * 1024
+SOCKET_FLOOD_FRAMES = 300
+SOCKET_FLOOD_WINDOW_S = 10.0
+"""Frames one plugin socket may receive in a window before it is closed. Each
+frame becomes an event for every dashboard and the plugin's worker, so a server
+sending them at wire speed would otherwise set the hub's pace."""
 DEVICE_SIZE_CAP = 1280 * 720
 DEVICE_PIXEL_FORMATS = {"420v": "nv12", "420f": "nv12", "yuvs": "yuyv422", "2vuy": "uyvy422"}
 """AVFoundation format subtypes mapped to ffmpeg pixel formats. avfoundation
@@ -303,6 +316,26 @@ def _authorize_macos_camera() -> None:
     )
 
 
+def _decodable_video_stream(container: Any) -> Any:
+    """Picks a container's first video stream, refusing one nothing can decode.
+
+    Args:
+        container: An opened PyAV input container.
+
+    Returns:
+        The stream.
+
+    Raises:
+        RuntimeError: If FFmpeg can demux the stream but has no decoder for it,
+            as for an SVG. PyAV then has no codec context, and decoding through
+            that ends the process.
+    """
+    stream = container.streams.video[0]
+    if stream.codec_context is None:
+        raise RuntimeError("no decoder for this stream")
+    return stream
+
+
 class AVSource:
     """Continuously decodes a stream, keeping only the freshest frame.
 
@@ -311,9 +344,11 @@ class AVSource:
     bespoke protocol, e.g. Bambu's chamber camera). When publish_url is set,
     each decoded frame is also transcoded to H.264 and pushed there, so sources
     MediaMTX cannot pull itself reach viewers as HLS. A push that fails costs
-    the live view alone: capture carries on feeding detection, the failure is
-    reported once through ``report``, and the push is tried again every
-    RECONNECT_DELAY_S.
+    the live view alone: it runs on a thread of its own, so capture carries on
+    feeding detection, the failure is reported once through ``report``, and the
+    push is tried again every RECONNECT_DELAY_S. ``finished`` is called from the reader's thread as it ends,
+    and ``shown_as`` is the address errors name when the source is one the hub
+    made up, such as the MediaMTX path a pulled camera is read from.
 
     A container's declared rate is taken for a network stream or a device and
     measured for a byte stream, whose raw MJPEG demuxer answers 25 whatever the
@@ -324,7 +359,8 @@ class AVSource:
     Frames are converted to RGB through one reused single-threaded scaler,
     for the reason H264Push documents, and one conversion at a time: a scaler
     is a single FFmpeg context, and the scheduler and a snapshot request can
-    both ask for the freshest frame at once.
+    both ask for the freshest frame at once. The conversion's own thread holds
+    that turn, since a cancelled ``grab`` leaves its thread still converting.
     """
 
     def __init__(
@@ -334,9 +370,13 @@ class AVSource:
         container_format: str | None = None,
         open_options: tuple[dict[str, str], ...] | None = None,
         report: Callable[[str, bool], None] = lambda message, recovered: None,
+        finished: Callable[[], None] = lambda: None,
+        shown_as: str | None = None,
     ) -> None:
         self._source = source
+        self._shown_as = shown_as if shown_as is not None else scrub_url(source) if isinstance(source, str) else None
         self._report = report
+        self._finished = finished
         self._publish_url = publish_url
         self._container_format = container_format
         self._open_options = open_options or DEVICE_OPEN_OPTIONS
@@ -346,13 +386,12 @@ class AVSource:
         self._latest: tuple[av.VideoFrame, float, float] | None = None
         self._latest_rgb: Frame | None = None
         self._reformatter = VideoReformatter()
-        self._converting = asyncio.Lock()
+        self._converting = threading.Lock()
         self._seq = 0
         self._stop = False
         self._monitoring = True
         self._demand_until = 0.0
         self._publish_failed = False
-        self._publish_retry_at = 0.0
         self._wake = threading.Event()
         self._wake.set()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -418,33 +457,37 @@ class AVSource:
             pipe: Any = None
             try:
                 container, pipe = self._open()
-                stream = container.streams.video[0]
+                stream = _decodable_video_stream(container)
                 declared = float(stream.average_rate or 0)
                 if isinstance(self._source, str) and not self.fps and 0 < declared <= 240:
                     self.fps = min(60.0, declared)
                 if self._publish_url:
                     rate = stream.guessed_rate or stream.average_rate
-                    push = H264Push(self._publish_url, int(rate) if rate and 0 < rate <= 60 else 15)
+                    push = H264Push(
+                        self._publish_url, int(rate) if rate and 0 < rate <= 60 else 15, RECONNECT_DELAY_S, self._published
+                    )
                 self._decode(container, stream, push)
             except Exception as exc:
                 self.last_error = self._without_credentials(str(exc))
                 logger.debug("camera source read failed: %s", self.last_error)
             finally:
+                self.online = False
                 if container is not None:
                     container.close()
                 if push is not None:
                     push.close()
                 if pipe is not None:
                     pipe.close()
-            self.online = False
+                self._latest = self._latest_rgb = None
             if not self._stop and self._demanded():
                 time.sleep(RECONNECT_DELAY_S)
+        self._finished()
 
     def _without_credentials(self, message: str) -> str:
         """Scrubs the source address out of an error PyAV raised, which quotes it in full."""
         if not isinstance(self._source, str):
             return message
-        return message.replace(self._source, scrub_url(self._source))
+        return message.replace(self._source, self._shown_as)
 
     def _decode(self, container: Any, stream: Any, push: H264Push | None) -> None:
         """Keeps the freshest frame until the source ends, transcoding if asked.
@@ -461,11 +504,14 @@ class AVSource:
                 for frame in container.decode(stream):
                     if self._stop or not self._demanded():
                         return
+                    if self._container_format is not None:
+                        # a device's raw frames point into buffers the close unmaps
+                        frame.make_writable()
                     self._seq += 1
                     self._latest = (frame, float(self._seq), time.time())
                     self.online = True
                     if push is not None:
-                        self._publish(push, frame)
+                        push.send(frame)
                     if not self.fps and time.monotonic() >= warmup_until:
                         samples.append(time.monotonic())
                         measured_for = samples[-1] - samples[0]
@@ -473,23 +519,17 @@ class AVSource:
                             self.fps = max(1.0, min(60.0, (len(samples) - 1) / (samples[-1] - samples[0])))
                 return
             except av.error.BlockingIOError:
+                if not self._demanded():
+                    return
                 time.sleep(0.02)
 
-    def _publish(self, push: H264Push, frame: av.VideoFrame) -> None:
-        """Pushes a frame to the live view, leaving capture running when that fails."""
-        if time.monotonic() < self._publish_retry_at:
-            return
-        try:
-            push.send(frame)
-        except av.error.FFmpegError as exc:
-            push.close()
-            self._publish_retry_at = time.monotonic() + RECONNECT_DELAY_S
-            if not self._publish_failed:
-                self._publish_failed = True
-                self.last_error = f"live view unavailable: {exc}"
-                self._report(f"{self.last_error}. Detection carries on without it", False)
-            return
-        if self._publish_failed:
+    def _published(self, error: Exception | None) -> None:
+        """Takes what became of a frame sent to the live view, from the push's thread."""
+        if error is not None and not self._publish_failed:
+            self._publish_failed = True
+            self.last_error = f"live view unavailable: {error}"
+            self._report(f"{self.last_error}. Detection carries on without it", False)
+        elif error is None and self._publish_failed:
             self._publish_failed = False
             self._report("live view restored", True)
 
@@ -503,18 +543,18 @@ class AVSource:
         latest = self._latest
         if latest is None or not self.online:
             return None
+        return await asyncio.to_thread(self._converted, latest)
+
+    def _converted(self, latest: tuple[av.VideoFrame, float, float]) -> Frame:
+        """Converts a decoded frame to RGB on the calling thread, or hands back the one already converted."""
         frame, seq, ts = latest
-        async with self._converting:
+        with self._converting:
             if self._latest_rgb is not None and self._latest_rgb.seq == seq:
                 return self._latest_rgb
-            rgb = await asyncio.to_thread(self._to_rgb, frame)
-            result = Frame(rgb=rgb, seq=seq, ts=ts)
+            result = Frame(rgb=self._reformatter.reformat(frame, format="rgb24", threads=1).to_ndarray(), seq=seq, ts=ts)
             if self._latest is latest:
                 self._latest_rgb = result
             return result
-
-    def _to_rgb(self, frame: av.VideoFrame) -> np.ndarray:
-        return self._reformatter.reformat(frame, format="rgb24", threads=1).to_ndarray()
 
     def close(self) -> None:
         """Asks the reader thread to stop."""
@@ -557,13 +597,13 @@ async def _read_within(resp: httpx.Response, max_bytes: int) -> bytes:
     """
     encoding = resp.headers.get("Content-Encoding", "identity").lower()
     if encoding not in ("gzip", "identity"):
-        raise RuntimeError(f"{resp.url.host} answered in {encoding}, which was not asked for")
+        raise RuntimeError("the answer is in an encoding that was not asked for")
     inflate = zlib.decompressobj(zlib.MAX_WBITS | 16) if encoding == "gzip" else None
     body = bytearray()
     async for chunk in resp.aiter_raw():
         body += inflate.decompress(chunk, max_bytes + 1 - len(body)) if inflate else chunk
         if len(body) > max_bytes:
-            raise RuntimeError(f"{resp.url.host} answered with more than {max_bytes // 1024} KB")
+            raise RuntimeError(f"the answer is larger than {max_bytes // 1024} KB")
     return bytes(body)
 
 
@@ -577,12 +617,12 @@ def _parsed(content: bytes, encoding: str | None, binary: bool) -> Any:
 
     Returns:
         Base64 for a binary reply, parsed JSON where the body is JSON, and the
-        text otherwise.
+        text otherwise, a body holding NaN or Infinity included.
     """
     if binary:
         return base64.b64encode(content).decode()
     try:
-        return json.loads(content)
+        return require_finite(parse_json(content))
     except ValueError:
         return content.decode(encoding or "utf-8", "replace")
 
@@ -595,17 +635,32 @@ class WebSocket:
         self._reader: asyncio.Task[None] | None = None
 
     def read(self, arrived: Callable[[str, str], None]) -> None:
-        """Starts reporting frames, and reports the close whatever ends it."""
+        """Starts reporting frames, and reports the close whatever ends it.
+
+        A socket sent more than ``SOCKET_FLOOD_FRAMES`` frames inside
+        ``SOCKET_FLOOD_WINDOW_S`` is closed, and its ``closed`` carries the reason.
+        """
 
         async def pump() -> None:
             arrived("open", "")
+            flooded = ""
+            window_ends, frames = 0.0, 0
             try:
                 async for frame in self._connection:
+                    now = time.monotonic()
+                    if now >= window_ends:
+                        window_ends, frames = now + SOCKET_FLOOD_WINDOW_S, 0
+                    frames += 1
+                    if frames > SOCKET_FLOOD_FRAMES:
+                        flooded = f"it was sent more than {SOCKET_FLOOD_FRAMES} frames in {SOCKET_FLOOD_WINDOW_S:.0f} seconds"
+                        break
                     arrived("message", frame if isinstance(frame, str) else frame.decode("utf-8", "replace"))
             except Exception as exc:
                 logger.info("plugin socket ended: %s", exc)
             finally:
-                arrived("closed", "")
+                arrived("closed", flooded)
+            if flooded:
+                self._connection.transport.abort()
 
         self._reader = asyncio.ensure_future(pump())
 
@@ -621,7 +676,7 @@ class WebSocket:
 
 
 class DiskFileStore:
-    """Print files and their previews on disk, under the data directory.
+    """Print files, their previews, kept frames and print recordings on disk, under the data directory.
 
     A file is written beside its final name and renamed into place once it is
     complete, so a read never sees a partial upload and an upload that fails
@@ -636,6 +691,17 @@ class DiskFileStore:
         """Where a key's bytes live, for serving straight from disk."""
         return self.root / key
 
+    @staticmethod
+    def _create_private(path: Path) -> Any:
+        """Opens a file for writing that nobody but the hub's user may read.
+
+        Held to the mode before anything is written too, since one left behind
+        by a hub that was killed keeps the mode it had.
+        """
+        path.touch(mode=0o600)
+        path.chmod(0o600)
+        return path.open("wb")
+
     async def store(self, key: str, chunks: AsyncIterable[bytes]) -> int:
         """Writes a file from its chunks, replacing any under that key.
 
@@ -645,7 +711,7 @@ class DiskFileStore:
         partial = self.path(f"{key}.part")
         size = 0
         try:
-            with await asyncio.to_thread(partial.open, "wb") as handle:
+            with await asyncio.to_thread(self._create_private, partial) as handle:
                 async for chunk in chunks:
                     await asyncio.to_thread(handle.write, chunk)
                     size += len(chunk)
@@ -658,6 +724,27 @@ class DiskFileStore:
     async def read(self, key: str) -> bytes:
         """Returns a stored file's bytes."""
         return await asyncio.to_thread(self.path(key).read_bytes)
+
+    async def append(self, key: str, data: bytes) -> int:
+        """Adds bytes to the end of a file nobody but the hub's user may read, returning where they begin."""
+
+        def write() -> int:
+            with os.fdopen(os.open(self.path(key), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab") as handle:
+                offset = handle.seek(0, os.SEEK_END)
+                handle.write(data)
+                return offset
+
+        return await asyncio.to_thread(write)
+
+    async def read_range(self, key: str, offset: int, size: int) -> bytes:
+        """Returns part of a stored file's bytes."""
+
+        def read() -> bytes:
+            with self.path(key).open("rb") as handle:
+                handle.seek(offset)
+                return handle.read(size)
+
+        return await asyncio.to_thread(read)
 
     async def remove(self, key: str) -> None:
         """Deletes a stored file, if there is one."""
@@ -677,52 +764,69 @@ class ServerPlatform:
         mediamtx_rtsp: str,
         update_asset: str | None = None,
         mediamtx_login: tuple[str, str] | None = None,
+        mediamtx_hls: str = "",
+        updater: Updater | None = None,
     ) -> None:
         self.version = metadata.version("printguard")
         self.update_asset = update_asset
+        self.updater = updater
         self.host = deployment(update_asset is not None)
-        data_dir.mkdir(parents=True, exist_ok=True)
+        prepare_data_directory(data_dir)
+        prepare_data_directory(data_dir / "prints")
+        self.files = DiskFileStore(data_dir / "prints")
         self._model_dir = model_dir
         self._inference: Inference | None = None
         self.workers = 1
         self.inference_device = "Initialising"
-        meta = json.loads((model_dir / "metadata.json").read_text())
-        protos = json.loads((model_dir / "prototypes.json").read_text())["prototypes"]
-        self.assets = vision.assets_from_dicts(meta, protos)
-        self._state_path = data_dir / "state.json"
+        self.inference_runtime = "Initialising"
         self._client = httpx.AsyncClient(follow_redirects=True)
-        self.mediamtx = MediaMTX(mediamtx_api, mediamtx_rtsp, self._client, mediamtx_login)
+        self._public_client = httpx.AsyncClient(transport=PublicOnlyTransport())
+        self._mediamtx_client = httpx.AsyncClient(trust_env=False)
+        self.mediamtx = MediaMTX(mediamtx_api, mediamtx_rtsp, self._mediamtx_client, mediamtx_login)
+        self.secrets = frozenset(url_secrets(mediamtx_api) | url_secrets(mediamtx_rtsp) | url_secrets(mediamtx_hls) | set((mediamtx_login or ())[1:]))
         self._sources: dict[str, AVSource] = {}
         self._closing: dict[str, AVSource] = {}
         self._notices: list[Notice] = []
+        self._state_file = StateFile(
+            data_dir / "state.json", lambda message, recovered: self._notices.append(Notice(message, recovered))
+        )
         self._declares_devices = os.environ.get("PRINTGUARD_CAMERAS") == "auto"
         self.plugin_runtime = None if os.environ.get("PRINTGUARD_PLUGINS") == "off" else WasmPluginRuntime()
-        self.files = DiskFileStore(data_dir / "prints")
         if self.plugin_runtime is None:
             logger.warning("plugins are disabled by PRINTGUARD_PLUGINS=off")
 
     async def configure(self, settings: dict[str, Any]) -> None:
-        """Selects the requested inference runtime."""
+        """Loads the detection model the settings name on the requested runtime.
+
+        The model it replaces is closed once every frame already sent to it
+        has come back, including one a ``classify`` call made outside the scheduler.
+        """
         runtime = settings["inference_runtime"]
-        inference = await asyncio.to_thread(Inference, self._model_dir, runtime)
+        inference = await asyncio.to_thread(Inference, self._model_dir / settings["model"], runtime)
         previous = self._inference
         self._inference = inference
         self.workers = inference.workers
         self.inference_device = inference.device
+        self.inference_runtime = inference.runtime
         if previous is not None:
+            await previous.drained()
             previous.close()
         self._notices += [Notice(message) for message in inference.skipped]
         logger.info(
-            "inference ready: %s via %s (%d workers, %.0f fps)",
+            "inference ready: the %s model on %s via %s (%d workers, %.0f fps)",
+            inference.assets.name,
             self.inference_device,
-            inference.runtime if runtime == "auto" else runtime,
+            self.inference_runtime,
             self.workers,
             inference.capacity_fps,
         )
 
     async def close(self) -> None:
-        """Releases the HTTP client, and the inference workers once a runtime is up."""
+        """Writes any state still queued, then releases the HTTP clients and the inference workers once a runtime is up."""
+        await asyncio.to_thread(self._state_file.flush)
         await self._client.aclose()
+        await self._public_client.aclose()
+        await self._mediamtx_client.aclose()
         if self._inference is not None:
             self._inference.close()
 
@@ -732,9 +836,8 @@ class ServerPlatform:
         return notices
 
     async def infer(self, rgb: np.ndarray) -> dict[str, Any]:
-        """Runs the model through the selected hardware provider."""
-        tensor = await asyncio.to_thread(vision.preprocess, rgb, self.assets)
-        return vision.classify(await self._inference.run(tensor), self.assets)
+        """Scores a frame with the loaded model through the selected hardware provider."""
+        return await self._inference.infer(rgb)
 
     async def discover_cameras(self) -> list[dict[str, Any]]:
         """Lists the host's video devices and active MediaMTX paths as attachable sources.
@@ -758,7 +861,8 @@ class ServerPlatform:
     async def open_camera(self, camera_id: str, source: dict[str, Any]) -> AVSource:
         """Attaches to a stream, getting URL sources into MediaMTX for viewers.
 
-        RTSP/RTMP URLs and WebRTC WHEP endpoints are pulled by MediaMTX;
+        RTSP/RTMP URLs and WebRTC WHEP endpoints are pulled by MediaMTX, with
+        its own login when the address is a stream pushed to its own listener;
         HTTP/MJPEG ones are read directly and transcoded back into MediaMTX so
         both inference and viewers see them. Device sources are the host's own
         cameras, captured through libavdevice in this process - not a browser
@@ -781,6 +885,7 @@ class ServerPlatform:
         container_format: str | None = None
         open_options: tuple[dict[str, str], ...] | None = None
         target: str | Callable[[], Any]
+        shown_as: str | None = None
         if source["kind"] == "device":
             await asyncio.to_thread(_authorize_macos_camera)
             container_format, target = _device_input(source["device_id"])
@@ -792,29 +897,37 @@ class ServerPlatform:
                 target = source["url"]
                 publish_url = self.mediamtx.rtsp_url(camera_id)
             else:
+                pushed = await self.mediamtx.own_path(source["url"])
+                if pushed is not None:
+                    pulled = self.mediamtx.rtsp_url(pushed)
                 await self.mediamtx.ensure_path(camera_id, pulled, source.get("fingerprint"))
                 target = self.mediamtx.rtsp_url(camera_id)
+                shown_as = scrub_url(source["url"])
         elif source["kind"] == "path":
             target = self.mediamtx.rtsp_url(source["path"])
+            shown_as = source["path"]
         elif source["kind"] == "bambu":
             target = partial(open_bambu_jpeg_stream, source["host"], source["access_code"])
             publish_url = self.mediamtx.rtsp_url(camera_id)
         else:
             raise ValueError(f"cannot open source kind {source['kind']!r}")
         reader = source.get("device_id", camera_id)
-        closing = self._closing.pop(reader, None)
-        if closing is not None and not await asyncio.to_thread(closing.stopped, READER_STOP_WAIT_S):
-            self._closing[reader] = closing
-            raise RuntimeError(
-                "this camera's last capture stopped answering and cannot be closed, so it is not opened again. "
-                "Restart PrintGuard to free it"
-            )
+        closing = self._closing.get(reader)
+        if closing is not None:
+            if not await asyncio.to_thread(closing.stopped, READER_STOP_WAIT_S):
+                raise RuntimeError(
+                    "this camera's last capture stopped answering and cannot be closed, so it is not opened again. "
+                    "Restart PrintGuard to free it"
+                )
+            self._closing.pop(reader, None)
         av_source = AVSource(
             target,
             publish_url,
             container_format,
             open_options,
             lambda message, recovered: self._notices.append(Notice(message, recovered, camera_id)),
+            lambda: self._forget_closed(reader, av_source),
+            shown_as,
         )
         self._sources[camera_id] = av_source
         try:
@@ -843,17 +956,23 @@ class ServerPlatform:
             await asyncio.sleep(0.1)
         source.view()
 
+    def _forget_closed(self, reader: str, source: AVSource) -> None:
+        """Drops a released source once its reader has ended, along with its last frames."""
+        if self._closing.get(reader) is source:
+            del self._closing[reader]
+
     async def release_camera(self, camera_id: str, source: dict[str, Any]) -> None:
         """Closes the source and removes any MediaMTX pull path.
 
         The path is removed for every URL camera without asking how its address
         would be opened today: a printer can change its webcam to one that can
         no longer be pulled, and the path was added for the address before.
+        ``remove_path`` knows whether it ever added one.
         """
         av_source = self._sources.pop(camera_id, None)
         if av_source:
-            av_source.close()
             self._closing[source.get("device_id", camera_id)] = av_source
+            av_source.close()
         if source["kind"] == "url":
             try:
                 await self.mediamtx.remove_path(camera_id)
@@ -867,29 +986,38 @@ class ServerPlatform:
         *,
         headers: dict[str, str] | None = None,
         json: dict[str, Any] | None = None,
-        data: bytes | None = None,
+        data: bytes | AsyncIterable[bytes] | None = None,
         binary: bool = False,
         timeout: float = 10.0,
-        follow_redirects: bool = True,
+        redirects: Redirects = "follow",
         max_bytes: int | None = None,
+        public_only: bool = False,
     ) -> tuple[int, Any]:
         """Performs an HTTP request with httpx, base64 encoding a binary reply.
 
         A capped request asks for gzip or nothing and is inflated here as it
         arrives, since httpx inflates a whole chunk before anyone can count it.
+        A ``public_only`` request goes through a client that resolves and checks
+        the name when it connects, and ignores any proxy in the environment.
 
         Raises:
-            RuntimeError: If a redirect made httpx replay the request under
-                another method, as it does a POST answered with 301 or 302,
-                so the request itself was never delivered, or if the body
+            PermissionError: If ``public_only`` is set and the host is on this
+                network.
+            RuntimeError: If ``redirects`` is ``"refuse"`` and the server
+                redirects, or a followed redirect made httpx replay the request
+                under another method, as it does a POST answered with 301 or
+                302, so the request itself was never delivered, or if the body
                 passes ``max_bytes`` or is neither gzip nor plain.
         """
         if max_bytes is not None:
             headers = httpx.Headers(headers)
             headers["Accept-Encoding"] = "gzip"
-        async with self._client.stream(
-            method, url, headers=headers, json=json, content=data, timeout=timeout, follow_redirects=follow_redirects
+        client = self._public_client if public_only else self._client
+        async with client.stream(
+            method, url, headers=headers, json=json, content=data, timeout=timeout, follow_redirects=redirects == "follow"
         ) as resp:
+            if redirects == "refuse" and resp.is_redirect:
+                raise RuntimeError(redirect_message(resp))
             hops = [*resp.history, resp]
             for hop, landed in zip(hops, hops[1:]):
                 if hop.status_code != 303 and landed.request.method != hop.request.method:
@@ -898,14 +1026,29 @@ class ServerPlatform:
             content = await resp.aread() if max_bytes is None else await _read_within(resp, max_bytes)
         return resp.status_code, _parsed(content, resp.encoding, binary)
 
-    async def open_socket(self, url: str, arrived: Callable[[str, str], None]) -> WebSocket:
-        """Connects a WebSocket and reads it on a task of its own.
+    async def open_socket(self, url: str, arrived: Callable[[str, str], None], public_only: bool = False) -> WebSocket:
+        """Connects a plugin's WebSocket and reads it on a task of its own.
+
+        A ``public_only`` connection is made to an address checked as
+        ``http`` checks it, and not through a proxy named in the environment.
+        The handshake carries ``PLUGIN_HEADER``, so the hub refuses one that
+        comes back to itself.
 
         Raises:
+            PermissionError: If ``public_only`` is set and the host is on this
+                network.
             websockets.InvalidStatus: If the server answers with anything but
                 the upgrade, a redirect included.
         """
-        connection = await ConnectWithoutRedirects(url, open_timeout=SOCKET_TIMEOUT_S, max_size=SOCKET_MAX_BYTES)
+        options: dict[str, Any] = {"open_timeout": SOCKET_TIMEOUT_S, "max_size": SOCKET_MAX_BYTES, "additional_headers": {PLUGIN_HEADER: "1"}}
+        if public_only:
+            target = urlsplit(url)
+            port = target.port or (443 if target.scheme == "wss" else 80)
+            connection = await connect_to_public(
+                target.hostname or "", port, lambda address: ConnectWithoutRedirects(url, host=address, port=port, proxy=None, **options)
+            )
+        else:
+            connection = await ConnectWithoutRedirects(url, **options)
         socket = WebSocket(connection)
         socket.read(arrived)
         return socket
@@ -925,14 +1068,29 @@ class ServerPlatform:
 
         try:
             return await asyncio.to_thread(encode)
-        except Exception:
+        except Exception as exc:
+            logger.warning("a frame could not be encoded as JPEG: %s", logs.describe(exc))
             return None
 
     async def decode_jpeg(self, data: bytes) -> np.ndarray | None:
-        """Decodes supplied image bytes to an RGB frame with PyAV."""
+        """Decodes a supplied JPEG or PNG to an RGB frame with PyAV.
+
+        FFmpeg is held to its two still-image demuxers, since left to probe the
+        bytes it will take an SDP description and listen on the network for its stream.
+
+        Args:
+            data: The image file's bytes.
+
+        Returns:
+            The frame, or None for anything but a JPEG or PNG it can decode within
+            ``CLASSIFY_MAX_PIXELS``.
+        """
         def decode() -> np.ndarray:
-            with av.open(io.BytesIO(data)) as container:
-                return next(container.decode(video=0)).reformat(format="rgb24", threads=1).to_ndarray()
+            with av.open(io.BytesIO(data), options={"format_whitelist": "jpeg_pipe,png_pipe"}) as container:
+                stream = _decodable_video_stream(container)
+                if stream.width * stream.height > CLASSIFY_MAX_PIXELS:
+                    raise ValueError(f"{stream.width}x{stream.height} is more than {CLASSIFY_MAX_PIXELS} pixels")
+                return next(container.decode(stream)).reformat(format="rgb24", threads=1).to_ndarray()
 
         try:
             return await asyncio.to_thread(decode)
@@ -942,37 +1100,11 @@ class ServerPlatform:
     def load_state(self) -> dict[str, Any]:
         """Reads persisted engine state from the data directory.
 
-        Returns:
-            The saved state, or nothing on a first boot. A file that will not
-            parse is moved aside before the hub starts empty, so the next save
-            cannot overwrite what is left of it.
+        Raises:
+            RuntimeError: If the data directory is one the hub's user may not use.
         """
-        try:
-            return json.loads(self._state_path.read_text())
-        except FileNotFoundError:
-            return {}
-        except ValueError as exc:
-            kept = self._state_path.with_suffix(".json.corrupt")
-            self._state_path.replace(kept)
-            logger.error("%s is damaged (%s), so the hub is starting empty. The file is kept as %s", self._state_path, exc, kept)
-            return {}
+        return self._state_file.load()
 
     def save_state(self, state: dict[str, Any]) -> None:
-        """Atomically writes engine state to the data directory, owner-readable only.
-
-        It holds printer passwords, notifier keys, API token hashes and whatever
-        credentials plugins have been given, so the temporary file is created
-        with that mode and held to it before anything is written: anything else
-        leaves a window where it is readable by everybody on the host. One left
-        behind by a hub that was killed mid-write keeps the mode it had, which
-        is why creating it that way is not enough. It is synced to disk before
-        the rename too, or a power cut can leave the new name pointing at a
-        file with nothing in it.
-        """
-        tmp = self._state_path.with_suffix(".tmp")
-        with open(tmp, "w", opener=partial(os.open, mode=0o600)) as handle:
-            tmp.chmod(0o600)
-            handle.write(json.dumps(state, indent=2))
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp.replace(self._state_path)
+        """Queues engine state to be written to the data directory, off the event loop."""
+        self._state_file.save(state)

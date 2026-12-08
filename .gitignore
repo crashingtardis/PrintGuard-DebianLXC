@@ -7,7 +7,6 @@ __pycache__/
 data/
 node_modules/
 web/dist/
-web/dist-site/
 *.tsbuildinfo
 /build/
 /dist/
@@ -19,3 +18,5 @@ proxmox/*
 !proxmox/create-printguard-lxc.sh
 !proxmox/install-printguard-lxc.sh
 !proxmox/update-printguard.sh
+auto.key
+auto.crt

@@ -8,6 +8,8 @@ import base64
 import hashlib
 import io
 import struct
+import time
+import tracemalloc
 import zipfile
 import zlib
 
@@ -125,7 +127,7 @@ PRUSA_SECOND_EXTRUDER = (
 ).encode()
 
 
-def sliced_3mf(plate: int = 1, image: bytes | None = PNG, gcode_text: bytes = BAMBU_PLATE, checksum: bool = False) -> bytes:
+def sliced_3mf(plate: int | str = 1, image: bytes | None = PNG, gcode_text: bytes = BAMBU_PLATE, checksum: bool = False) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("3D/3dmodel.model", "<model/>")
@@ -137,8 +139,9 @@ def sliced_3mf(plate: int = 1, image: bytes | None = PNG, gcode_text: bytes = BA
     return buffer.getvalue()
 
 
-def bgcode(*blocks: bytes, checksum: int = 1) -> bytes:
-    return b"GCDE" + struct.pack("<IH", 1, checksum) + b"".join(blocks)
+def bgcode(*blocks: bytes, checksum: int = 1, gcode: bool = True) -> bytes:
+    printed = [block(1, struct.pack("<H", 0), b"G1 X1\n", checksum=bool(checksum))] if gcode else []
+    return b"GCDE" + struct.pack("<IH", 1, checksum) + b"".join([*blocks, *printed])
 
 
 def block(kind: int, params: bytes, body: bytes, compression: int = 0, checksum: bool = True) -> bytes:
@@ -197,7 +200,7 @@ def test_sliced_3mf_reads_its_plate_and_falls_back_to_the_plate_image() -> None:
         "bed": None,
     }
     assert sliced.thumbnail == PNG and sliced.thumbnail_type == "image/png"
-    assert gcode.plate_gcode(sliced_3mf(plate=2)) == (2, BAMBU_PLATE)
+    assert gcode.plate_gcode(sliced_3mf(plate=2)) == ("Metadata/plate_2.gcode", BAMBU_PLATE)
 
 
 def test_a_thumbnail_inside_the_plate_gcode_beats_the_plate_image() -> None:
@@ -255,7 +258,7 @@ def test_binary_gcode_cut_short_or_damaged_is_refused_as_any_other_bad_file() ->
 
 
 def test_a_file_that_unpacks_past_the_cap_is_refused_before_it_is_unpacked(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(gcode, "MAX_MEMBER_BYTES", 1024)
+    monkeypatch.setattr(gcode, "MAX_UNPACKED_BYTES", 1024)
     monkeypatch.setattr(gcode, "MAX_BLOCK_BYTES", 1024)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -266,7 +269,7 @@ def test_a_file_that_unpacks_past_the_cap_is_refused_before_it_is_unpacked(monke
         gcode.inspect(buffer.getvalue(), "3mf")
     with pytest.raises(ValueError, match="unpacks to more than"):
         gcode.retemper(buffer.getvalue(), "3mf", {"nozzle": 210.0})
-    with pytest.raises(ValueError, match="inflates to more than"):
+    with pytest.raises(ValueError, match="come to more than"):
         gcode.inspect(bomb, "bgcode")
 
 
@@ -274,8 +277,35 @@ def test_binary_gcode_whose_blocks_inflate_past_the_cap_between_them_is_refused(
     monkeypatch.setattr(gcode, "MAX_BLOCK_BYTES", 1024)
     preview = block(5, struct.pack("<HHH", 0, 16, 16), b"\0" * 400, compression=1)
     assert gcode.inspect(bgcode(preview, preview), "bgcode").thumbnail == b"\0" * 400
-    with pytest.raises(ValueError, match="inflates to more than"):
+    with pytest.raises(ValueError, match="come to more than"):
         gcode.inspect(bgcode(preview, preview, preview), "bgcode")
+
+
+def test_binary_gcode_blocks_that_are_not_compressed_count_towards_the_cap_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gcode, "MAX_BLOCK_BYTES", 1024)
+    preview = block(5, struct.pack("<HHH", 0, 16, 16), b"\0" * 400)
+    metadata = block(4, struct.pack("<H", 0), b"\n" * 400)
+    assert gcode.inspect(bgcode(preview, metadata), "bgcode").thumbnail == b"\0" * 400
+    for blocks in ((preview, preview, preview), (preview, metadata, metadata), (block(4, struct.pack("<H", 0), b"\n" * 1025),)):
+        with pytest.raises(ValueError, match="come to more than"):
+            gcode.inspect(bgcode(*blocks), "bgcode")
+
+
+def test_binary_gcode_with_more_blocks_than_a_slicer_writes_is_refused() -> None:
+    empty = block(5, struct.pack("<HHH", 0, 1, 1), b"")
+    assert gcode.inspect(bgcode(*[empty] * gcode.MAX_BLOCKS), "bgcode").thumbnail == b""
+    with pytest.raises(ValueError, match="more than 1000 blocks"):
+        gcode.inspect(bgcode(*[empty] * (gcode.MAX_BLOCKS + 1)), "bgcode")
+
+
+def test_a_time_written_as_a_long_run_of_digits_is_read_without_stalling() -> None:
+    digits = b"1" * 200_000
+    started = time.perf_counter()
+    for line in (b"; estimated printing time (normal mode) = " + digits, b";TIME:" + digits, b";Filament used: " + digits + b"m"):
+        with pytest.raises(ValueError):
+            gcode.inspect(line + b"\nG1 X1\n", "gcode")
+    assert time.perf_counter() - started < 2
+    assert gcode.inspect(b"; estimated printing time (normal mode) = 1h 2m 3s\nG1 X1\n", "gcode").meta["time_s"] == 3723
 
 
 def test_a_number_too_large_to_be_one_is_refused() -> None:
@@ -291,6 +321,32 @@ def test_a_number_too_large_to_be_one_is_refused() -> None:
     ):
         with pytest.raises(ValueError, match="must be a finite number"):
             gcode.inspect(crafted, "gcode")
+
+
+@pytest.mark.parametrize(
+    "crafted",
+    [
+        b"; estimated printing time (normal mode) = " + b"9" * 4300 + b"d\nG1 X1\n",
+        b"; estimated printing time (normal mode) = " + b"9" * 4300 + b"s\nG1 X1\n",
+        b"; estimated printing time (normal mode) = 366d\nG1 X1\n",
+        b";TIME:" + b"9" * 4300 + b"\n",
+        b"; filament used [g] = 2000000\n",
+        b"; filament used [mm] = 2000000000\n",
+        b"M104 S5000\n",
+        b"; first_layer_temperature = 5000\nM104 S200\n",
+    ],
+)
+def test_a_number_a_slicer_would_never_write_is_refused_before_it_can_poison_the_state(crafted: bytes) -> None:
+    with pytest.raises(ValueError, match="a number in this file"):
+        gcode.inspect(crafted, "gcode")
+
+
+def test_text_a_file_names_itself_with_is_cut_to_the_length_of_a_print_name() -> None:
+    meta = gcode.inspect(b"; printer_model = " + b"A" * 3_000_000 + b"\n; generated by PrusaSlicer " + b"1" * 1_000_000 + b"\nG1 X1\n", "gcode").meta
+    assert meta["printer_model"] == "A" * gcode.TEXT_MAX
+    assert meta["slicer"] == f"PrusaSlicer {'1' * 80}"[: gcode.TEXT_MAX]
+    producer = gcode.inspect(bgcode(block(0, struct.pack("<H", 0), b"Producer=" + b"P" * 5000 + b"\n")), "bgcode").meta
+    assert producer["slicer"] == "P" * gcode.TEXT_MAX
 
 
 def test_temperatures_move_together_and_leave_probing_alone() -> None:
@@ -389,3 +445,448 @@ def test_temperatures_that_cannot_move_are_refused() -> None:
         gcode.retemper(b"M109 S215\nG1 X1\n", "gcode", {"bed": 60})
     with pytest.raises(ValueError, match="above 0"):
         gcode.retemper(PRUSA_HEATED, "gcode", {"nozzle": 0})
+
+
+def test_a_target_that_would_turn_a_cooler_layer_off_is_refused() -> None:
+    """A bed at 60 for the first layer and 55 after, asked for 4, was rewritten to M140 S0 for the rest of the print."""
+    cooler_after = PRUSA_HEATED.replace(b"G1 X1 E1\n", b"G1 X1 E1\nM140 S55\n").replace(b"; bed_temperature = 60", b"; bed_temperature = 55")
+    with pytest.raises(ValueError, match="lowering the bed by 56°C would turn it off where this file sets it to 55°C"):
+        gcode.retemper(cooler_after, "gcode", {"bed": 4})
+    assert b"M190 S10\n" in (moved := gcode.retemper(cooler_after, "gcode", {"bed": 10})) and b"M140 S5\n" in moved
+
+
+def test_a_wait_written_with_r_moves_with_its_set_point() -> None:
+    """Marlin waits on ``M109 R`` and ``M190 R`` too, and one left behind holds the print at the old temperature."""
+    moved = gcode.retemper(b"M140 S60\nM190 R60\nM104 S200\nM109 R200\nG1 X1\n", "gcode", {"nozzle": 230, "bed": 70})
+    assert moved == b"M140 S70\nM190 R70\nM104 S230\nM109 R230\nG1 X1\n"
+    assert gcode.inspect(b"M190 R60\nM109 R200\nG1 X1\n", "gcode").meta["nozzle"] == 200.0
+
+
+def test_a_plate_that_understates_its_size_is_not_unpacked_whole() -> None:
+    """The cap reads the size the archive declares, so no more than that may be inflated."""
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Metadata/plate_1.gcode", b"G1 X1 Y1 E1\n" * (32 * 1024 * 1024 // 12))
+    raw = bytearray(packed.getvalue())
+    struct.pack_into("<I", raw, raw.rfind(b"PK\x01\x02") + 24, 1024)
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="not a zip archive"):
+            gcode.plate_gcode(bytes(raw))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024 * 1024, f"{peak // 1024 // 1024} MB was inflated for a plate that declared 1 KB"
+
+
+def test_naming_the_plate_does_not_unpack_it() -> None:
+    plate = sliced_3mf(gcode_text=b"G1 X1 Y1 E1\n" * (32 * 1024 * 1024 // 12), image=None)
+    tracemalloc.start()
+    try:
+        assert gcode.plate_name(plate) == "Metadata/plate_1.gcode"
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1024 * 1024, f"{peak // 1024} KB was held to name a plate"
+
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_a_3mf_member_packed_with_anything_but_deflate_is_refused_before_it_is_read(compression: int) -> None:
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", compression) as archive:
+        archive.writestr("Metadata/plate_1.gcode", b"G1 X1\n")
+    with pytest.raises(ValueError, match="compression PrintGuard does not read"):
+        gcode.inspect(packed.getvalue(), "3mf")
+    with pytest.raises(ValueError, match="compression PrintGuard does not read"):
+        gcode.retemper(packed.getvalue(), "3mf", {"nozzle": 210.0})
+
+
+def test_a_3mf_member_other_than_the_plate_packed_with_anything_but_deflate_is_refused_on_upload() -> None:
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Metadata/plate_1.gcode", PRUSA)
+        archive.writestr("3D/3dmodel.model", b"<model/>", zipfile.ZIP_BZIP2)
+    with pytest.raises(ValueError, match="3dmodel.model in this 3mf uses a compression PrintGuard does not read"):
+        gcode.inspect(packed.getvalue(), "3mf")
+
+
+def test_a_3mf_whose_files_unpack_past_the_cap_between_them_is_refused_before_any_is_rewritten(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gcode, "MAX_UNPACKED_BYTES", 4096)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("Metadata/plate_1.gcode", PRUSA)
+        for index in range(3):
+            archive.writestr(f"Metadata/filler_{index}.bin", b"\0" * 2048)
+    for call in (lambda: gcode.inspect(packed.getvalue(), "3mf"), lambda: gcode.retemper(packed.getvalue(), "3mf", {"nozzle": 230.0})):
+        with pytest.raises(ValueError, match="3mf unpacks to more than"):
+            call()
+
+
+def test_a_damaged_3mf_is_refused_as_any_other_bad_file() -> None:
+    whole = sliced_3mf(gcode_text=PRUSA_HEATED)
+    start = whole.index(b"Metadata/plate_1.gcode") + len(b"Metadata/plate_1.gcode")
+    scrambled = whole[:start] + bytes(255 - byte for byte in whole[start : start + 24]) + whole[start + 24 :]
+    newer_zip = bytearray(whole)
+    newer_zip[newer_zip.rfind(b"PK\x01\x02") + 6] = 99
+    encrypted = bytearray(whole)
+    encrypted[encrypted.rfind(b"PK\x01\x02") + 8] |= 1
+    for damaged in (scrambled, bytes(newer_zip), bytes(encrypted), whole[: len(whole) // 2]):
+        with pytest.raises(ValueError, match="cut short or damaged"):
+            gcode.inspect(damaged, "3mf")
+        with pytest.raises(ValueError, match="cut short or damaged"):
+            gcode.retemper(damaged, "3mf", {"nozzle": 210.0})
+
+
+def test_a_3mf_stored_without_compression_is_still_read() -> None:
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("Metadata/plate_1.gcode", PRUSA)
+    assert gcode.inspect(packed.getvalue(), "3mf").meta["slicer"] == "PrusaSlicer 2.8.1"
+
+
+def test_a_3mf_whose_plate_gcode_is_empty_is_refused() -> None:
+    empty = sliced_3mf(gcode_text=b"")
+    with pytest.raises(ValueError, match="plate_1.gcode in this 3mf is empty"):
+        gcode.inspect(empty, "3mf")
+    with pytest.raises(ValueError, match="is empty"):
+        gcode.plate_name(empty)
+    with pytest.raises(ValueError, match="is empty"):
+        gcode.retemper(empty, "3mf", {"nozzle": 215})
+
+
+def test_binary_gcode_with_no_gcode_or_an_empty_block_of_it_is_refused() -> None:
+    metadata = block(3, struct.pack("<H", 0), b"printer_model=MK4S\n")
+    with pytest.raises(ValueError, match="holds no gcode"):
+        gcode.inspect(bgcode(metadata, gcode=False), "bgcode")
+    with pytest.raises(ValueError, match="gcode in this binary gcode file is empty"):
+        gcode.inspect(bgcode(metadata, block(1, struct.pack("<H", 0), b"")), "bgcode")
+
+
+def test_a_plate_written_with_a_leading_zero_is_found_and_rewritten_under_its_own_name() -> None:
+    archive = sliced_3mf(plate="01", gcode_text=BAMBU_HEATED, checksum=True)
+    assert gcode.plate_name(archive) == "Metadata/plate_01.gcode"
+    assert gcode.plate_gcode(archive) == ("Metadata/plate_01.gcode", BAMBU_HEATED)
+    assert gcode.inspect(archive, "3mf").thumbnail == PNG
+    moved = gcode.retemper(archive, "3mf", {"nozzle": 240, "bed": 65})
+    assert moved != archive
+    plate = gcode.plate_gcode(moved)[1]
+    assert b"M109 S240\n" in plate
+    with zipfile.ZipFile(io.BytesIO(moved)) as rewritten:
+        assert rewritten.read("Metadata/plate_01.gcode.md5") == hashlib.md5(plate).hexdigest().upper().encode()
+
+
+def test_a_retemper_that_moved_nothing_it_was_asked_to_move_says_so() -> None:
+    with pytest.raises(ValueError, match="none of the temperatures in this file moved"):
+        gcode.retemper(b"; nozzle_temperature_initial_layer: 225\nM109 S230\nG1 X1\n", "gcode", {"nozzle": 240})
+    assert gcode.retemper(b"M109 S230\nG1 X1\n", "gcode", {"nozzle": 230}) == b"M109 S230\nG1 X1\n"
+
+
+def test_set_points_move_however_the_file_spells_them() -> None:
+    spelt = b"M104S215\n  M109 S215\nm104 s215\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=215\nset_heater_temperature target=60 heater=heater_bed\n"
+    left_alone = b"M1040 S215\nSET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=215\nN5 M104 S215*33\n"
+    moved = gcode.retemper(spelt + left_alone, "gcode", {"nozzle": 230.0, "bed": 65.0})
+    assert moved == b"M104S230\n  M109 S230\nm104 s230\nSET_HEATER_TEMPERATURE HEATER=extruder TARGET=230\nset_heater_temperature target=65 heater=heater_bed\n" + left_alone
+    assert gcode.inspect(b"SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60\nM104S215\n", "gcode").meta.items() >= {"nozzle": 215.0, "bed": 60.0}.items()
+
+
+def test_a_file_whose_lines_end_with_a_carriage_return_alone_is_read_and_moved() -> None:
+    classic_mac = b";TIME:60\rM104 S200\rM140 S60\rG1 X1\r"
+    assert gcode.inspect(classic_mac, "gcode").meta.items() >= {"time_s": 60, "nozzle": 200.0, "bed": 60.0}.items()
+    assert gcode.retemper(classic_mac, "gcode", {"nozzle": 220.0}) == b";TIME:60\rM104 S220\rM140 S60\rG1 X1\r"
+
+
+def test_an_empty_file_is_refused() -> None:
+    for ext in ("gcode", "bgcode", "3mf"):
+        with pytest.raises(ValueError):
+            gcode.inspect(b"", ext)
+    with pytest.raises(ValueError, match="empty"):
+        gcode.inspect(b"", "gcode")
+
+
+def test_binary_gcode_cut_short_inside_a_deflated_block_is_refused() -> None:
+    whole = bgcode(block(4, struct.pack("<H", 0), b"printer_model=MK4S\n" * 64, compression=1), gcode=False)
+    with pytest.raises(ValueError, match="cut short or damaged"):
+        gcode.inspect(whole[:-12], "bgcode")
+
+
+FIRST_LAYERS = {
+    "PrusaSlicer 2.9.1": (
+        (
+            b"; generated by PrusaSlicer 2.9.1 on 2025-03-13 at 16:00:21 UTC\n"
+            b"; first layer extrusion width = 0.50mm\n"
+            b"M142 S36 ; set heatbreak target temp\n"
+            b"M107\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:0.2\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "PrusaSlicer 2.8.0 for Klipper": (
+        (
+            b"; generated by PrusaSlicer 2.8.0 on 2024-12-01 at 15:06:24 UTC\n"
+            b"; first layer extrusion width = 0.56mm\n"
+            b"SET_PRESSURE_ADVANCE EXTRUDER=extruder ADVANCE=0.027\n"
+            b"M107\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:0.28\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "SuperSlicer 2.5.59": (
+        (
+            b"; generated by SuperSlicer 2.5.59 on 2022-09-15 at 18:15:31 UTC\n"
+            b"; first layer extrusion width = 4.74mm\n"
+            b"M109 S191 ; set temperature and wait for it to be reached\n"
+            b"M107\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:2.25\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "SuperSlicer 2.3.56 for Klipper, CRLF": (
+        (
+            b"; Postprocessed by [ArcWelder](https://github.com/FormerLurker/ArcWelderLib)\r\n"
+            b"; first layer extrusion width = 0.56mm\r\n"
+            b"M190 S110 ; set bed temperature and wait for it to be reached\r\n"
+            b"M107\r\n"
+        ),
+        (
+            b";LAYER_CHANGE\r\n"
+            b";Z:0.2\r\n"
+            b";LAYER_CHANGE\r\n"
+        ),
+    ),
+    "OrcaSlicer 2.3.2": (
+        (
+            b"; HEADER_BLOCK_START\n"
+            b"; total layer number: 2\n"
+            b"; first layer extrusion width = 0.40mm\n"
+            b"; filament start gcode\n"
+            b"M106 S0\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:0.2\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "OrcaSlicer 2.2.0 for Klipper": (
+        (
+            b"; HEADER_BLOCK_START\n"
+            b"; total layer number: 4\n"
+            b"; first layer extrusion width = 0.56mm\n"
+            b"; Filament gcode\n"
+            b"M106 S0\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:0.25\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "OrcaSlicer 2.3.2 for the Snapmaker U1": (
+        (
+            b"; HEADER_BLOCK_START\n"
+            b"; total layer number: 9\n"
+            b"; first layer extrusion width = 0.50mm\n"
+            b"SET_PRINT_STATS_INFO TOTAL_LAYER=9\n"
+            b"SET_PRINT_STATS_INFO CURRENT_LAYER=0\n"
+            b"; Change Tool1 -> Tool1 (layer -1)\n"
+            b";===== \xe5\xba\x8a\xe9\x9d\xa2\xe5\xbc\x82\xe7\x89\xa9\xe6\xa3\x80\xe6\xb5\x8b ========\n"
+            b"M106 S0\n"
+            b"M106 P2 S0\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:0.2\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "Snapmaker Orca 2.3.5 for the U1, cut down by whoever shared it": (
+        (
+            b"; HEADER_BLOCK_START\n"
+            b"; total layer number: 2\n"
+            b"; first layer extrusion width = 0.50mm\n"
+            b"SET_PRINT_STATS_INFO TOTAL_LAYER=499 CURRENT_LAYER=0\n"
+            b"; Change Tool1 -> Tool1 (layer -1)\n"
+            b"; \xe5\xbc\xba\xe5\x86\xb7\n"
+            b"M106 S0\n"
+            b"M106 P2 S0\n"
+        ),
+        (
+            b";LAYER_CHANGE\n"
+            b";Z:5.25\n"
+            b";LAYER_CHANGE\n"
+        ),
+    ),
+    "Bambu Studio 2.9.1 for the X1C": (
+        (
+            b"; HEADER_BLOCK_START\n"
+            b"; total layer number: 5\n"
+            b"; additional_fan_full_speed_layer = 0,0\n"
+            b"; before_layer_change_gcode = \n"
+            b"; bottom_color_penetration_layers = 3\n"
+            b";=========register first layer scan=====\n"
+            b"M204 S10000\n"
+            b"G1 Z.6 F30000\n"
+        ),
+        (
+            b"; CHANGE_LAYER\n"
+            b"; Z_HEIGHT: 0.2\n"
+            b"; CHANGE_LAYER\n"
+        ),
+    ),
+    "Bambu Studio 2.4.0": (
+        (
+            b"; HEADER_BLOCK_START\n"
+            b"; total layer number: 75\n"
+            b"; before_layer_change_gcode = \n"
+            b"; bottom_color_penetration_layers = 3\n"
+            b"; bottom_shell_layers = 3\n"
+            b"G21\n"
+            b"M83 ; use relative distances for extrusion\n"
+        ),
+        (
+            b"; CHANGE_LAYER\n"
+            b"; Z_HEIGHT: 0.2\n"
+            b"; CHANGE_LAYER\n"
+        ),
+    ),
+    "Cura 5.9.1": (
+        (
+            b";FLAVOR:Marlin\n"
+            b";Layer height: 0.16\n"
+            b"G1 F2700 E-5\n"
+            b";LAYER_COUNT:24\n"
+        ),
+        (
+            b";LAYER:0\n"
+            b"M107\n"
+            b";LAYER:1\n"
+        ),
+    ),
+    "Cura 5.7.0 with a raft, CRLF": (
+        (
+            b";FLAVOR:Marlin\r\n"
+            b";Layer height: 0.2\r\n"
+            b"G1 F1500 E-6.5\r\n"
+            b";LAYER_COUNT:58\r\n"
+        ),
+        (
+            b";LAYER:-6\r\n"
+            b"M107\r\n"
+            b";LAYER:-5\r\n"
+        ),
+    ),
+    "Cura 5.14.0 with a raft": (
+        (
+            b";FLAVOR:Marlin\n"
+            b";Layer height: 0.2\n"
+            b"G1 F4800 E-0.8\n"
+            b";LAYER_COUNT:100\n"
+        ),
+        (
+            b";LAYER:-8\n"
+            b"M107\n"
+            b";LAYER:-7\n"
+        ),
+    ),
+    "ideaMaker 5.2.4 for Klipper": (
+        (
+            b";Sliced by ideaMaker 5.2.4.8581, 2025-08-29 12:56:28 UTC+0200\n"
+            b";PRINTING_TIME: 0\n"
+            b";REMAINING_TIME: 3606\n"
+        ),
+        (
+            b";LAYER:0\n"
+            b";Z:0.150\n"
+            b";LAYER:1\n"
+        ),
+    ),
+    "ideaMaker 4.2.0 with a raft, CRLF": (
+        (
+            b";Sliced by ideaMaker 4.2.0.5250, 2021-09-03 09:54:14 UTC-0700\r\n"
+            b";REMAINING_TIME: 744\r\n"
+            b"M106 S0\r\n"
+        ),
+        (
+            b";LAYER:-2\r\n"
+            b";Z:0.500\r\n"
+            b";LAYER:-2\r\n"
+        ),
+    ),
+    "Simplify3D 5.1.1, CRLF": (
+        (
+            b"; G-Code generated by Simplify3D(R) Version 5.1.1\r\n"
+            b";   layerHeight,0.30000\r\n"
+            b";   topSolidLayers,3\r\n"
+            b";   bottomSolidLayers,3\r\n"
+            b";   useAdaptiveLayerHeights,0\r\n"
+            b"G1 Y100 F5000 ; quick wipe\r\n"
+            b"; process Process 1\r\n"
+        ),
+        (
+            b"; layer 1, Z = 0.3600\r\n"
+            b"T0\r\n"
+            b"; layer 2, Z = 0.6600\r\n"
+        ),
+    ),
+    "Simplify3D 4.1.2, CRLF": (
+        (
+            b"; G-Code generated by Simplify3D(R) Version 4.1.2\r\n"
+            b";   layerHeight,0.2\r\n"
+            b";   topSolidLayers,3\r\n"
+            b";   bottomSolidLayers,3\r\n"
+            b";   firstLayerHeightPercentage,150\r\n"
+            b"G1 X100.0 E12.5  F1000.0 ; priming\r\n"
+            b"; process Process1\r\n"
+        ),
+        (
+            b"; layer 1, Z = 0.300\r\n"
+            b"T0\r\n"
+            b"; layer 2, Z = 0.500\r\n"
+        ),
+    ),
+}
+"""What each slicer writes before and at its first layer, its own output cut down to its first line, the lines before the first layer that mention layers and the two lines before it, then its first layer and the next layer's marker."""
+
+
+@pytest.mark.parametrize(("before", "layers"), FIRST_LAYERS.values(), ids=FIRST_LAYERS)
+def test_the_first_layer_is_found_where_each_slicer_marks_it(before: bytes, layers: bytes) -> None:
+    assert gcode.first_layer_offset(before + layers) == len(before), "the offset counts bytes, as Klipper's file position does"
+
+
+@pytest.mark.parametrize(
+    "gcode_text",
+    [
+        b";LAYER:1\n;LAYER:2\n",
+        b"; layer 2, Z = 0.500\n",
+        b";BEFORE_LAYER_CHANGE\n;AFTER_LAYER_CHANGE\n;LAYER_COUNT:24\n",
+        b"; layer_change_gcode = ;LAYER_CHANGE\\n;[layer_z]\n",
+        b"M117 ;LAYER_CHANGE\n",
+        b"PRINT_START\nG1 X10 E5\n",
+    ],
+)
+def test_text_that_only_looks_like_a_first_layer_or_a_later_layer_is_not_taken_for_one(gcode_text: bytes) -> None:
+    assert gcode.first_layer_offset(gcode_text) is None, "a later layer taken for the first would leave the first unwatched"
+
+
+@pytest.mark.parametrize(
+    ("layers", "expected"),
+    [
+        (b";LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\n", 0),
+        (b"; CHANGE_LAYER\n; Z_HEIGHT: 0.28\n; LAYER_HEIGHT: 0.28\n", 0),
+        (b";LAYER_CHANGE\r\n; Z_HEIGHT: 0.2\r\n;HEIGHT:0.2\r\n", 0),
+        (b";LAYER_CHANGE\n;Z:0.4\n;HEIGHT:0.2\n;LAYER_CHANGE\n;Z:0.6\n;HEIGHT:0.2\n", None),
+        (b"; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n; LAYER_HEIGHT: 0.2\n", None),
+    ],
+    ids=["PrusaSlicer", "Bambu Studio", "OrcaSlicer for a Bambu Lab printer, CRLF", "PrusaSlicer's second layer", "Bambu Studio's second layer"],
+)
+def test_a_marker_written_before_every_layer_is_the_first_only_where_its_height_is_its_z(layers: bytes, expected: int | None) -> None:
+    assert gcode.first_layer_offset(layers) == expected, "each slicer writes the first layer's height as its Z, and a later layer's as the step up to it"

@@ -6,15 +6,20 @@ yields the sustainable total rate, which is water-filled across cameras so no
 camera is allocated beyond its effective rate (its native frame rate, held to
 the cap its user set) and spare capacity flows to cameras that can use it.
 Frames are grabbed at dispatch time and identified by sequence, so a frame is
-never inferred twice and results always describe the present.
+never inferred twice and results always describe the present. A camera cropped
+wider than a square is scored square by square, which the latency estimate
+takes in like any other cost.
 """
 
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
 from typing import Any, Awaitable, Callable
+
+import numpy as np
 
 from . import logs, vision
 from .platform import Frame, Platform
@@ -31,6 +36,29 @@ ResultSink = Callable[[Camera, Frame, dict[str, Any]], Awaitable[None]]
 ErrorSink = Callable[[str], None]
 
 
+async def infer_squares(platform: Platform, frames: list[np.ndarray]) -> dict[str, Any]:
+    """Scores each square of a frame and answers with the riskiest.
+
+    A defect anywhere in the frame is a defect, so the frame is as risky as
+    its worst square.
+
+    Args:
+        platform: Runs the model.
+        frames: The squares, as ``vision.squares`` gives them, or the whole
+            frame when only its middle square is watched.
+
+    Returns:
+        The classify() result of the square with the highest defect score.
+    """
+    results = [await platform.infer(frame) for frame in frames]
+    return max(results, key=lambda result: result["defect_score"])
+
+
+def _interval(camera: Camera) -> float:
+    """Seconds between a camera's inferences at the rate it is allocated."""
+    return 1.0 / max(0.1, camera.target_fps or camera.effective_fps)
+
+
 class Scheduler:
     """Allocates inference slots across registered cameras."""
 
@@ -39,7 +67,7 @@ class Scheduler:
         self._registry = registry
         self._on_result = on_result
         self._on_error = on_error
-        self._last_error_at = 0.0
+        self._last_error_at: dict[str, float] = {}
         self._dispatch_lock = asyncio.Lock()
         self._jobs: set[asyncio.Task[None]] = set()
         self._camera_jobs: dict[str, asyncio.Task[None]] = {}
@@ -53,10 +81,13 @@ class Scheduler:
         self.infer_ms = 0.0
 
     async def reconfigure(self, configure: Callable[[], Awaitable[None]]) -> None:
-        """Drains active work and applies a new inference configuration."""
+        """Drains active work and applies a new inference configuration.
+
+        An inference cancelled while it drains, as a camera restart does, has
+        finished as far as the switch is concerned.
+        """
         async with self._dispatch_lock:
-            if self._jobs:
-                await asyncio.gather(*self._jobs)
+            await asyncio.gather(*self._jobs, return_exceptions=True)
             await configure()
             self.reset()
 
@@ -97,8 +128,13 @@ class Scheduler:
             remaining -= camera.target_fps
 
     def cancel_camera(self, camera: Camera) -> None:
-        """Cancels the active inference job for a restarted camera."""
+        """Cancels the active inference job of a camera that is restarted or removed."""
         if task := self._camera_jobs.get(camera.id):
+            task.cancel()
+
+    def cancel_all(self) -> None:
+        """Cancels every inference job, including one whose camera is no longer registered."""
+        for task in self._jobs:
             task.cancel()
 
     async def dispatch(self) -> float:
@@ -109,7 +145,9 @@ class Scheduler:
         pass that finds nothing due sleeps until the earliest idle camera's
         interval is up or any inference finishes, whichever comes first.
         Sleeping on the idle cameras alone would hold a fast camera that is
-        mid-inference to the pace of a slow one beside it.
+        mid-inference to the pace of a slow one beside it. A camera whose rate
+        was raised is due within its new interval, not the one it was
+        dispatched at.
 
         Returns:
             Seconds until another pass is worth making, which is always none.
@@ -119,12 +157,14 @@ class Scheduler:
             self.allocate()
             now = time.monotonic()
             idle = [c for c in self._registry.schedulable() if not c.inferring]
+            for camera in idle:
+                camera.next_due = min(camera.next_due, now + _interval(camera))
             due = [c for c in idle if now >= c.next_due]
             if due:
                 camera = min(due, key=lambda c: c.next_due)
                 await self._slots.acquire()
                 camera.inferring = True
-                camera.next_due = time.monotonic() + 1.0 / max(0.1, camera.target_fps or camera.effective_fps)
+                camera.next_due = time.monotonic() + _interval(camera)
                 task = asyncio.create_task(self._job(camera))
                 self._jobs.add(task)
                 task.add_done_callback(self._jobs.discard)
@@ -135,6 +175,7 @@ class Scheduler:
                         self._camera_jobs.pop(camera.id)
 
                 task.add_done_callback(forget)
+                task.add_done_callback(functools.partial(self._release, camera))
                 return 0.0
             wait = min((c.next_due - now for c in idle), default=IDLE_POLL_S)
         try:
@@ -161,7 +202,7 @@ class Scheduler:
                 contrast=camera.contrast,
                 sharpness=camera.sharpness,
             )
-            result = await self._platform.infer(rgb)
+            result = await infer_squares(self._platform, vision.squares(rgb) if camera.crop else [rgb])
             elapsed_ms = (time.monotonic() - started) * 1000.0
             self.infer_ms = (
                 elapsed_ms
@@ -173,10 +214,12 @@ class Scheduler:
         except Exception as exc:
             camera.next_due = time.monotonic() + STALE_RETRY_S
             logger.debug("inference failed on '%s'", camera.name, exc_info=True)
-            if time.monotonic() - self._last_error_at > ERROR_THROTTLE_S:
-                self._last_error_at = time.monotonic()
+            if time.monotonic() - self._last_error_at.get(camera.id, float("-inf")) > ERROR_THROTTLE_S:
+                self._last_error_at[camera.id] = time.monotonic()
                 self._on_error(f"inference failed on '{camera.name}': {logs.describe(exc)}")
-        finally:
-            camera.inferring = False
-            self._slots.release()
-            self._job_finished.set()
+
+    def _release(self, camera: Camera, _: asyncio.Task[None]) -> None:
+        """Frees a job's worker slot and camera, even for a job cancelled before it ran a step."""
+        camera.inferring = False
+        self._slots.release()
+        self._job_finished.set()

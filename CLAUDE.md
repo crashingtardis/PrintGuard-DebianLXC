@@ -5,14 +5,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 PrintGuard watches 3D-printer cameras with an on-device vision model, pauses the printer
 on a sustained defect, and pushes a snapshot alert. It runs as a self-hosted **hub**, either
 the Docker image or the macOS and Windows desktop app, and that is the only way to run it.
-Frames leave hardware the user owns only when they review a print and send its frames for
-training.
+Frames stay on the user's hardware. A defect snapshot goes to the alert channels and MQTT broker
+they set up, and nothing else leaves unless they review a print and send its frames for training.
 
 ## Commands
 
 ```bash
 uv sync                                   # Python engine + hub server (use uv, never pip)
-uv run printguard                         # hub on :8000 (MediaMTX is bundled into the image; for video in dev: brew install mediamtx && MEDIAMTX_BINARY=$(which mediamtx) uv run printguard)
+uv run printguard                         # hub on :8000 (MediaMTX is bundled into the image. For video in dev: brew install mediamtx, 1.19.0 or newer, && MEDIAMTX_BINARY=$(which mediamtx) uv run printguard)
 cd web && npm install && npm run dev      # UI hot-reload on :5173, proxied to :8000
 
 uv run pytest                             # engine simulation + adapter contract tests
@@ -20,16 +20,26 @@ uv run pytest tests/test_engine.py::test_fair_allocation_and_dedup   # a single 
 cd web && npm run typecheck               # strict TypeScript over the UI
 cd web && npm run test:sandbox            # the browser plugin sandbox in Playwright, chromium and webkit
 cd web && npm run build                   # production UI build
-cd web && npm run site                    # the GitHub Pages landing page (web/site), hot-reload
 cd feedback-worker && npm ci && npm test  # the training inbox Worker
+bash tests/saved_states/capture.sh 3.0.1  # what a release saves, from its image (Docker, port 8010)
 ```
 
-There is no Python lint step. The **tests** check in CI runs `uv run pytest`, `npm run typecheck`
-and `npm run test:sandbox` in `web/`, and the feedback Worker's `typecheck` and tests.
+There is no Python lint step. The **tests** check in CI runs `uv run pytest`, on Python 3.12 and
+again on the image's 3.14, `npm run typecheck` and `npm run test:sandbox` in
+`web/`, and the feedback Worker's `typecheck` and tests.
+
+To keep CI fast, those run as parallel jobs, and `tests` is only a gate that passes once they all
+have, so branch protection never changes. Playwright is sharded four ways per browser with
+`fullyParallel`, inside the `mcr.microsoft.com/playwright` image matched to the lockfile's
+version, so every test in `web/tests/` must stand alone and never rely on another running first.
+Shards split by test count, so the slow `a11y.spec.ts` tests fill shard 1. To check a shard as
+CI runs it use `npx playwright test --project=sandbox-webkit --shard=1/4`, and to rebalance change
+the `shard` list in `.github/workflows/ci.yml`. Add a new suite as its own job that the `tests`
+gate `needs`, not as a step on an existing one.
 
 ## Architecture
 
-Read [docs/architecture.md](docs/architecture.md) for the full picture and diagrams; the
+Read [docs/architecture.md](docs/architecture.md) for the full picture and diagrams. The
 essentials a change must respect:
 
 - **The engine decides, the platform does.** The engine's own logic in `printguard/engine/` does
@@ -44,9 +54,12 @@ essentials a change must respect:
 - **The engine owns one JSON command/event protocol.**
   [`engine/engine.py`](printguard/engine/engine.py) dispatches commands through its
   `_handlers` map and broadcasts events to subscribed transport "sinks". `state_event()`
-  is the full snapshot the UI renders; any new engine-owned data the UI needs is added
+  is the full snapshot the UI renders, and any new engine-owned data the UI needs is added
   there. The UI is **presentation-only** - it never holds logic the engine should own, and
-  it reaches the engine over one WebSocket (`/api/ws`).
+  it reaches the engine over one WebSocket (`/api/ws`), bar a sliced file's bytes, which go to
+  `POST /api/prints`. Its pages are hash routes in [`web/src/router.tsx`](web/src/router.tsx),
+  so the dashboard keeps working under a proxy subpath, and only true modals stay in the store's
+  `dialog`.
 
 - **Resources vs monitors.** A **camera** (video source) and a **printer** (control-service
   connection) are registered resources, created/deleted only in their registry. A
@@ -67,7 +80,7 @@ essentials a change must respect:
   actions all follow from the adapter. CONTRIBUTING.md has the step-by-step.
 
 - **Plugins are third-party code, and none of it runs in the engine.**
-  [`engine/plugins.py`](printguard/engine/plugins.py) only sources and hash-pins it; execution
+  [`engine/plugins.py`](printguard/engine/plugins.py) only sources and hash-pins it. Execution
   is a sandbox on each side (an opaque-origin iframe in the dashboard for `plugin.js` and
   `panel.html`, QuickJS in WebAssembly on the hub for `worker.js`, via
   `platform.plugin_runtime`). A plugin returns a view and a list of effects and
@@ -76,28 +89,24 @@ essentials a change must respect:
   in that module is the single policy both sides apply.
 
 - **The programmatic surface adds no logic.** The REST API (`server/api.py`, `/api/v1`) and MCP
-  server (`server/mcp.py`, `/mcp`) are thin transports over `engine.request()`, scoped by
-  cumulative `read ⊂ control ⊂ manage` tokens. The Home Assistant MQTT bridge
+  server (`server/mcp.py`, `/mcp`) are thin transports over the engine, with every command going
+  through `engine.request()`, scoped by cumulative `read ⊂ control ⊂ manage` tokens. The Home Assistant MQTT bridge
   (`server/mqtt.py`) is a third such transport: it consumes engine events via `add_sink` and
   routes inbound commands through `engine.request()`, publishing one Home Assistant device
   per monitor via MQTT discovery (config in `settings.mqtt`, gated by broker access). None
   add logic, so they cannot drift from the dashboard.
 
-- **Fail safe, fail loud.** A monitor's `watching` state gates inference; only a *positive*
-  "not printing" stands it down (losing the signal keeps watching). Nothing on the alert
-  path swallows errors - failed printer actions, notifier failures and dropped feeds emit
-  `error`/`warning` events. See `engine/watchdog.py`.
+- **Fail safe, fail loud.** A monitor's `watching` state gates inference, and only a *positive*
+  "not printing" stands it down (losing the signal keeps the last answer). Nothing on the alert
+  path swallows errors - failed printer actions, notifier failures, an alert picture that cannot
+  be encoded and dropped feeds emit `error`/`warning` events. See `engine/watchdog.py`.
 
 - **State** persists through `platform.load_state()`/`save_state()`, a JSON file in the
   hub's data directory.
 
-- **The website is not the dashboard.** `web/site/` is the GitHub Pages landing page, a second
-  Vite root sharing `web/src/styles.css`. The hub never serves it and it never imports the
-  store, which opens the engine socket on import.
-
 ## Conventions
 
-- **No comments; let names document intent.** The TypeScript/React UI carries **no** comments
+- **No comments, let names document intent.** The TypeScript/React UI carries **no** comments
   or JSDoc - never narrate what the code does. Everything under [`plugins/`](plugins) is the
   exception, since it is what a plugin author reads to learn the API:
   [`plugin.d.ts`](plugins/plugin.d.ts) carries TSDoc on every member for the hover, and the
@@ -108,29 +117,37 @@ essentials a change must respect:
   whenever the function takes arguments, gives something back or fails. Never repeat a type
   there: the signature is annotated, so say what a value means, not what it is.
 - **Minimal and consolidated.** No fallbacks, defensive guards or speculative abstractions
-  unless asked. Prefer extending/refactoring existing code over adding parallel variants;
-  delete code a change makes dead.
-- `from __future__ import annotations` heads every Python module; type everything.
+  unless asked. Prefer extending/refactoring existing code over adding parallel variants,
+  and delete code a change makes dead.
+- `from __future__ import annotations` heads every Python module. Type everything.
 - **The version lives only in `pyproject.toml`.** Read it at runtime via
-  `importlib.metadata.version("printguard")`; bump it with `uv version --bump {patch,minor,major}`.
+  `importlib.metadata.version("printguard")` and bump it with `uv version --bump {patch,minor,major}`.
 - **Tests.** `tests/test_engine.py` simulates the engine against `tests/fakes.py`
-  (`FakePlatform`); `tests/test_adapters.py` pins each adapter's exact request shapes;
+  (`FakePlatform`). `tests/test_adapters.py` pins each adapter's exact request shapes.
   `tests/test_plugin_runtime.py` runs real JavaScript in the shipped QuickJS build to hold the
   hub's plugin sandbox to what it promises, and `web/tests/sandbox.spec.ts` does the same for
   the browser sandbox through Playwright (`npm run test:sandbox`, chromium and webkit), beside
-  `web/tests/dashboard.spec.ts`, which drives the dashboard against a faked hub, and
-  `web/tests/markdown.spec.ts` for README rendering. `tests/test_plugin_network.py` holds where
+  `web/tests/dashboard.spec.ts`, which drives the dashboard against a faked hub,
+  `web/tests/a11y.spec.ts`, which runs axe for WCAG 2.2 AA over every page and dialog in both
+  themes at phone and desktop widths, and `web/tests/markdown.spec.ts` for README rendering. The
+  faked hub and its builders live in `web/tests/fixtures.ts`. `tests/test_plugin_network.py` holds where
   a plugin's requests, sockets and sign-in may go, with `test_urls.py` and
-  `test_plugin_schema.py` beside it; `tests/test_app.py` and `tests/test_platform.py` cover the
-  hub's routes and its `Platform`; the REST API, MCP server, MQTT bridge, tokens, update check,
-  gcode reader, MediaMTX client and plugin linter each have a `tests/test_<name>.py`.
+  `test_plugin_schema.py` beside it. `tests/test_app.py` and `tests/test_platform.py` cover the
+  hub's routes and its `Platform`. `tests/test_desktop.py` holds the desktop app's launch
+  decisions and `tests/test_feedback_pull.py` the training inbox's pull script. The REST API, MCP
+  server, MQTT bridge, tokens, update check, gcode reader, MediaMTX client, plugin linter, plugin
+  install, state file and feedback each have a `tests/test_<name>.py`.
+  `tests/test_saved_states.py` starts the engine on the state each earlier release saved, kept in
+  `tests/saved_states/`, and fails if a record, stored value or file is lost.
   `web/launch/launch.spec.ts` drives a running build from camera to alert, and CI runs it on
-  the container and both desktop apps before a release merges. New
-  scheduler/monitor/watchdog/protocol behaviour extends the former; a new adapter is tested
+  the container and both desktop apps before a release merges. The same job installs the last
+  release, seeds it through `web/launch/upgrade.spec.ts` and checks every record survives each
+  way users update. New
+  scheduler/monitor/watchdog/protocol behaviour extends the former, and a new adapter is tested
   in the latter. Tests reach the engine through `engine.handle()`/`engine.request()`, not by
   poking internals.
 - **Prose: English, no em dashes.** Never use `—` in docs, changelog entries, commit
-  messages, PR descriptions or UI copy; use a comma, colon, brackets or a spaced hyphen.
+  messages, PR descriptions or UI copy. Use a comma, colon, brackets or a spaced hyphen.
   Concise and factual, no filler or salesmanship.
 - **Anything published is written in the first person, as the maintainer.** PR titles and
   descriptions, issue and PR comments, commit messages and release notes all go out under the
@@ -147,15 +164,15 @@ change made wrong or redundant. Never leave a doc describing something that no l
 
 | Changed | Update |
 |---|---|
-| Install steps, ports, image tags, headline features | `README.md`, and the landing page in `web/site/Home.tsx` |
-| A supported printer service, camera source or alert channel | The lists in `README.md`, `web/site/Home.tsx` and `web/src/guide.tsx` |
+| Install steps, ports, image tags, headline features | `README.md` |
+| A supported printer service, camera source or alert channel | The lists in `README.md` and `web/src/guide.tsx` |
 | Engine protocol, events, `Platform` contract, scheduler, logging, repo layout | `docs/architecture.md` |
 | A printer integration or its setup, the print library, temperatures | `docs/printers.md` |
 | A camera source | `docs/cameras.md` |
 | A monitor or camera setting, risk history | `docs/monitoring.md` |
 | The frames kept from a print, what's sent for training, the Worker's limits | `docs/feedback.md` |
 | A notifier, or when a notice is sent | `docs/notifications.md` |
-| Model runtimes, execution providers, image variants, GPU setup | `docs/hardware.md` |
+| Detection models, model runtimes, execution providers, image variants, GPU setup | `docs/hardware.md` |
 | Exposure, proxies, origin checks, ports, hardening, an environment variable, the data directory | `docs/deployment.md` |
 | A REST endpoint, MCP tool, scope, response shape or Home Assistant entity | `docs/api.md` |
 | Installing plugins, a permission, what a plugin can reach | `docs/plugins.md` |
@@ -180,8 +197,15 @@ heading in [CHANGELOG.md](CHANGELOG.md). The release branch owns the bump and th
 The changelog section is published **verbatim** as the GitHub release notes - write it for
 someone deciding whether to pull the new image, not about the implementation.
 
-Five checks are required: **tests** (`uv run pytest`, the UI's `typecheck` and `test:sandbox`,
-and the feedback Worker's `typecheck` and tests), **audit** (`uv audit` and `npm audit`
+The release branch also owns `WHATS_NEW` in [`web/src/guide.tsx`](web/src/guide.tsx), the What's
+new dialog an updated hub shows once. Add the release's highlights if users should see or act on
+something, delete pages it supersedes, drop entries older than three releases and check each
+remaining page's `shownWhen` still holds. A dashboard test fails if the list isn't kept that way.
+It also captures the previous release's saved state with `tests/saved_states/capture.sh`, which
+`tests/test_saved_states.py` fails without.
+
+Five checks are required: **tests** (`uv run pytest`, the UI's `typecheck` and
+`test:sandbox`, and the feedback Worker's `typecheck` and tests), **audit** (`uv audit` and `npm audit`
 over the lockfiles), the production **image** build (which
 also builds the UI), **version** (not yet tagged, with a matching
 changelog section) and, on pull requests into `main` only, **launch** (the container and both

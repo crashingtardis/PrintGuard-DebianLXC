@@ -11,15 +11,18 @@ from __future__ import annotations
 from typing import Any
 
 from .bambu import BambuAdapter
-from .base import HEATERS, DeviceAction, DeviceState, DeviceStatus, Heater, IntegrationAdapter
+from .base import HEATERS, DeviceAction, DeviceState, DeviceStatus, Heater, IntegrationAdapter, PrintOutcome
+from .creality import CrealityAdapter
 from .elegoo import ElegooAdapter
+from .flashforge import FlashForgeAdapter
 from .klipper import KlipperAdapter
 from .octoprint import OctoPrintAdapter
 from .prusa import PrusaAdapter
+from .ultimaker import UltimakerAdapter
 
 INTEGRATIONS: dict[str, IntegrationAdapter] = {
     adapter.id: adapter
-    for adapter in (OctoPrintAdapter(), KlipperAdapter(), PrusaAdapter(), BambuAdapter(), ElegooAdapter())
+    for adapter in (OctoPrintAdapter(), KlipperAdapter(), PrusaAdapter(), BambuAdapter(), ElegooAdapter(), UltimakerAdapter(), CrealityAdapter(), FlashForgeAdapter())
 }
 
 
@@ -36,5 +39,6 @@ __all__ = [
     "Heater",
     "IntegrationAdapter",
     "INTEGRATIONS",
+    "PrintOutcome",
     "integrations_meta",
 ]

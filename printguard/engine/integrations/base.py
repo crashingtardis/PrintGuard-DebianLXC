@@ -9,27 +9,47 @@ printguard.engine.integrations.INTEGRATIONS.
 
 from __future__ import annotations
 
+import ipaddress
+import math
 from abc import abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Container
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from ..adapters import Adapter, HttpFn
+from ..adapters import Adapter, HttpFn, require_reply
+from ..bounds import clamp
 
 HEATERS = ("nozzle", "bed")
 """The heaters every service is read and controlled through, by PrintGuard's names."""
 
 
 class DeviceStatus(str, Enum):
-    """Canonical printer states every adapter normalises to."""
+    """Canonical printer states every adapter normalises to.
+
+    ``PREPARING`` is a job the printer says is running whose part it has not
+    started printing, such as heating, homing and levelling in the start code.
+    An adapter reports it only from a signal that says so, and that implies
+    nothing of the part is on the bed yet, and never again once the part has
+    started within the same job. A service that cannot tell reports
+    ``PRINTING``, since failing towards watching is the safe direction.
+    """
 
     PRINTING = "printing"
+    PREPARING = "preparing"
     PAUSED = "paused"
     IDLE = "idle"
     ERROR = "error"
     OFFLINE = "offline"
     UNKNOWN = "unknown"
+
+
+class PrintOutcome(str, Enum):
+    """How a print ended, as far as its service says."""
+
+    FINISHED = "finished"
+    CANCELLED = "cancelled"
+    ERROR = "error"
 
 
 class DeviceAction(str, Enum):
@@ -52,6 +72,10 @@ class Heater:
     actual: float
     target: float
 
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.actual) and math.isfinite(self.target)):
+            raise ValueError("a heater's temperatures must be finite numbers")
+
     @classmethod
     def reported(cls, actual: Any, target: Any) -> Heater | None:
         """Builds a heater from a service's reading and target.
@@ -63,6 +87,9 @@ class Heater:
 
         Returns:
             The heater, or None when there is no reading.
+
+        Raises:
+            ValueError: If a temperature is NaN or infinite.
         """
         if actual is None:
             return None
@@ -79,12 +106,15 @@ class DeviceState:
 
     Attributes:
         status: Canonical printer state.
-        progress: Job completion percentage in [0, 100].
+        progress: Job completion percentage in [0, 100], and 0 while the
+            printer prepares, since a service may still report the last job's.
         job: Name of the active job file, if any.
         remaining_s: Seconds the service expects the job to take from now,
             or None where it does not say.
         nozzle: The hotend, or None where the service reports none.
         bed: The heated bed, or None where the service reports none.
+        outcome: How the last print ended while the service still says so,
+            which a service in error always has, or None where it does not say.
     """
 
     status: DeviceStatus
@@ -93,6 +123,12 @@ class DeviceState:
     remaining_s: int | None = None
     nozzle: Heater | None = None
     bed: Heater | None = None
+    outcome: PrintOutcome | None = None
+
+    def __post_init__(self) -> None:
+        self.progress = 0.0 if self.status is DeviceStatus.PREPARING else clamp("progress", self.progress, 0.0, 100.0)
+        if self.status is DeviceStatus.ERROR:
+            self.outcome = PrintOutcome.ERROR
 
     def public(self) -> dict[str, Any]:
         """Serialises the state for the event protocol."""
@@ -103,6 +139,7 @@ class DeviceState:
             "remaining_s": self.remaining_s,
             "nozzle": self.nozzle.public() if self.nozzle else None,
             "bed": self.bed.public() if self.bed else None,
+            "outcome": self.outcome.value if self.outcome else None,
         }
 
 
@@ -223,7 +260,9 @@ def webcam_url(base_url: str, stream: str, api_ports: Container[int]) -> str:
     for their web interface to resolve against its own origin. A base URL on
     one of the service's own API ports routes no webcam path, so it is joined
     on the scheme's default port, where that web interface is. Any other port
-    is the web server or a proxy in front of it and is kept.
+    is the web server or a proxy in front of it and is kept. A URL on loopback
+    (``http://127.0.0.1:8080/?action=stream``) is the printer's own, which the
+    hub would read as itself, so it takes the base URL's host and keeps its port.
 
     Args:
         base_url: The service's configured API address.
@@ -231,10 +270,21 @@ def webcam_url(base_url: str, stream: str, api_ports: Container[int]) -> str:
         api_ports: The ports the service's own API listens on.
 
     Returns:
-        The stream URL, an absolute one unchanged.
+        The stream URL, an absolute one that is not on loopback unchanged.
     """
-    if urlsplit(stream).scheme:
-        return stream
-    host = urlsplit(base_url)
+    host, reported = urlsplit(base_url), urlsplit(stream)
+    if reported.scheme:
+        if not _is_loopback(reported.hostname or ""):
+            return stream
+        name = host.netloc.rpartition("@")[2].removesuffix(f":{host.port}")
+        return urlunsplit(reported._replace(netloc=f"{name}:{reported.port}" if reported.port else name))
     netloc = host.netloc.rpartition(":")[0] if host.port in api_ports else host.netloc
     return urljoin(urlunsplit((host.scheme, netloc, "", "", "")), stream)
+
+
+def _is_loopback(hostname: str) -> bool:
+    """Whether a URL's host is the machine it is read on."""
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return hostname == "localhost"

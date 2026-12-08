@@ -11,12 +11,15 @@ import os
 import shutil
 import sys
 import tempfile
-from importlib.metadata import version
+from importlib.metadata import requires, version
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.version import Version
 from PyInstaller.utils.hooks import collect_all, collect_dynamic_libs, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).parent
+VERSION = version("printguard")
 ICON = os.environ.get("PRINTGUARD_ICON") or None
 MEDIAMTX = os.environ.get("MEDIAMTX_BUNDLE")
 
@@ -33,11 +36,15 @@ datas = [
     (str(ROOT / "models"), "models"),
     (str(ROOT / "mediamtx.yml"), "."),
     (str(ROOT / "THIRD_PARTY_NOTICES.md"), "."),
+    (str(ROOT / "LICENSE.md"), "."),
     (str(ROOT / "web" / "dist"), "static"),
     (str(icon_png), "."),
     (str(ROOT / "printguard" / "server" / "runtime"), "printguard/server/runtime"),
 ]
-datas += copy_metadata("printguard") + copy_metadata("fastmcp", recursive=True)
+datas += copy_metadata("printguard")
+for requirement in map(Requirement, requires("printguard")):
+    if requirement.marker is None or requirement.marker.evaluate({"extra": "desktop"}):
+        datas += copy_metadata(requirement.name, recursive=True)
 
 hiddenimports = (
     collect_submodules("uvicorn")
@@ -62,6 +69,37 @@ if sys.platform == "win32":
     binaries += winrt_binaries + collect_dynamic_libs("winui3")
     hiddenimports += winrt_hidden + collect_submodules("winui3") + ["win32api", "win32con", "win32job"]
 
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VarFileInfo,
+        VarStruct,
+        VSVersionInfo,
+    )
+
+    numeric_version = (*Version(VERSION).release, 0)
+    # SignPath signs only an exe whose ProductName and ProductVersion match the artifact configuration.
+    version_resource = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=numeric_version, prodvers=numeric_version),
+        kids=[
+            StringFileInfo([
+                StringTable("040904B0", [
+                    StringStruct("CompanyName", "Oliver Bravery"),
+                    StringStruct("FileDescription", "PrintGuard"),
+                    StringStruct("FileVersion", VERSION),
+                    StringStruct("OriginalFilename", "PrintGuard.exe"),
+                    StringStruct("ProductName", "PrintGuard"),
+                    StringStruct("ProductVersion", VERSION),
+                ])
+            ]),
+            VarFileInfo([VarStruct("Translation", [0x0409, 0x04B0])]),
+        ],
+    )
+else:
+    version_resource = None
+
 a = Analysis(
     [str(Path(SPECPATH) / "desktop_entry.py")],
     pathex=[str(ROOT)],
@@ -77,8 +115,9 @@ exe = EXE(
     name="PrintGuard",
     console=False,
     icon=ICON,
+    version=version_resource,
     codesign_identity=os.environ.get("APPLE_SIGNING_IDENTITY"),
-    entitlements_file=str(Path(SPECPATH) / "entitlements.plist"),
+    entitlements_file=str(Path(SPECPATH) / "PrintGuard.entitlements"),
 )
 coll = COLLECT(exe, a.binaries, a.datas, name="PrintGuard")
 
@@ -90,7 +129,7 @@ if sys.platform == "darwin":
         bundle_identifier="io.printguard.desktop",
         info_plist={
             "CFBundleName": "PrintGuard",
-            "CFBundleShortVersionString": version("printguard"),
+            "CFBundleShortVersionString": VERSION,
             "NSHighResolutionCapable": True,
             "LSUIElement": True,
             "NSCameraUsageDescription": "PrintGuard watches this device's camera for print defects.",

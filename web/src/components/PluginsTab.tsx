@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { useShallow } from "zustand/react/shallow";
 import { fromBase64, renderMarkdown } from "../markdown";
-import { pluginFile, runsHere } from "../plugins";
+import { pluginFile, repositoryFiles, runsHere } from "../plugins";
 import { useStore } from "../store";
 import type { CatalogueEntry, PluginManifest, PluginRecord } from "../types";
+import { ConfirmButton } from "./ConfirmButton";
 import { ConsentDialog, PermissionList } from "./PluginConsent";
 import { PluginSecrets } from "./PluginSecrets";
 import { useSettingsFooter } from "./SettingsFooter";
 import { Toggle } from "./Toggle";
+import { webUrl } from "../urls";
 
 const REPO_HINT = "owner/repo, or owner/repo/path@branch";
+const MAX_ZIP_BYTES = 12 * 1024 * 1024;
 
 function parseRepo(raw: string): Record<string, unknown> | null {
   const [location, ref] = raw.trim().replace(/^https:\/\/github\.com\//, "").split("@");
@@ -28,11 +33,12 @@ function readZip(file: File): Promise<string> {
 
 export function PluginIcon({ url, name, size }: { url: string | null; name: string; size: number }) {
   const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [url]);
   if (!url || broken) {
     return (
       <span
         aria-hidden
-        className="grid shrink-0 place-items-center rounded-xl border border-line-1 bg-ink-2 text-accent display font-bold"
+        className="grid shrink-0 place-items-center border border-line-1 bg-ink-2 text-accent display font-bold"
         style={{ width: size, height: size, fontSize: size * 0.44 }}
       >
         {name.slice(0, 1).toUpperCase()}
@@ -46,14 +52,14 @@ export function PluginIcon({ url, name, size }: { url: string | null; name: stri
       width={size}
       height={size}
       loading="lazy"
-      className="shrink-0 rounded-xl border border-line-0 bg-ink-2"
+      className="shrink-0 border border-line-0 bg-ink-2"
       style={{ width: size, height: size }}
       onError={() => setBroken(true)}
     />
   );
 }
 
-function Runs({ platforms }: { platforms: string[] | undefined }) {
+function Runs({ platforms, needs }: { platforms: string[] | undefined; needs?: string }) {
   const engine = useStore((s) => s.engine);
   const labels = engine?.plugin_platforms ?? {};
   const host = engine?.host ?? "";
@@ -67,23 +73,21 @@ function Runs({ platforms }: { platforms: string[] | undefined }) {
         </span>
       ))}
       {!here && <span className="chip chip-bad">Not on {labels[host] ?? host}</span>}
+      {needs && <span className="chip chip-bad">Needs PrintGuard {needs}</span>}
     </div>
   );
 }
 
 function InstallButton({ entry, installed }: { entry: CatalogueEntry; installed: boolean }) {
   const installPlugin = useStore((s) => s.installPlugin);
-  const isPending = useStore((s) => s.isPending);
+  const installing = useStore((s) => s.isPending("plugin.install"));
   const host = useStore((s) => s.engine?.host ?? "");
   const here = runsHere(entry.platforms, host);
   return (
     <button
       className="btn btn-primary shrink-0"
-      disabled={installed || !here || isPending("plugin.install")}
-      onClick={(event) => {
-        event.stopPropagation();
-        installPlugin({ kind: "github", repo: entry.repo, path: entry.path ?? "", ref: entry.ref });
-      }}
+      disabled={installed || !here || entry.supported === false || installing}
+      onClick={() => installPlugin({ kind: "github", repo: entry.repo, path: entry.path ?? "", ref: entry.ref })}
     >
       {installed ? "Installed" : "Install"}
     </button>
@@ -96,7 +100,7 @@ function EnableToggle({ plugin }: { plugin: PluginRecord }) {
   const [consenting, setConsenting] = useState(false);
   const accepted = plugin.manifest.permissions.every((p) => plugin.granted.includes(p));
   return (
-    <span onClick={(event) => event.stopPropagation()}>
+    <>
       <Toggle
         label={`Enable ${plugin.manifest.name}`}
         hideLabel
@@ -108,16 +112,17 @@ function EnableToggle({ plugin }: { plugin: PluginRecord }) {
       {consenting && (
         <ConsentDialog plugin={plugin} permissions={permissions} onClose={() => setConsenting(false)} />
       )}
-    </span>
+    </>
   );
 }
 
 const IMAGE_TYPES: Record<string, string> = { png: "png", jpg: "jpeg", jpeg: "jpeg", webp: "webp", gif: "gif", svg: "svg+xml" };
 
 function dataUrl(page: Record<string, string>, path: string | undefined): string | null {
-  const data = path ? page[path] : undefined;
+  const data = path && Object.hasOwn(page, path) ? page[path] : undefined;
   if (!data || !path) return null;
-  const kind = IMAGE_TYPES[path.split(".").pop()!.toLowerCase()] ?? "png";
+  const ext = path.split(".").pop()!.toLowerCase();
+  const kind = Object.hasOwn(IMAGE_TYPES, ext) ? IMAGE_TYPES[ext] : "png";
   return `data:image/${kind};base64,${data}`;
 }
 
@@ -140,28 +145,26 @@ function PluginCard({ item, onOpen }: { item: StoreItem; onOpen: () => void }) {
   const name = plugin?.manifest.name ?? entry?.name ?? item.id;
   const description = plugin?.manifest.description || entry?.description || "";
   const attention = plugin && (plugin.failure || !plugin.manifest.permissions.every((p) => plugin.granted.includes(p)));
+  const reconnecting = useStore((s) => s.reconnecting);
 
   useEffect(() => {
-    if (plugin && plugin.source.kind !== "github" && plugin.manifest.icon) fetchPluginPage(plugin.id);
-  }, [plugin?.id]);
+    if (plugin && plugin.source.kind !== "github" && plugin.manifest.icon && !reconnecting) fetchPluginPage(plugin.id);
+  }, [plugin?.id, reconnecting]);
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      className="flex cursor-pointer items-center gap-3 rounded border border-line-0 bg-ink-1 p-3 text-left transition-colors hover:border-accent"
-      onClick={onOpen}
-      onKeyDown={(event) => (event.key === "Enter" || event.key === " ") && (event.preventDefault(), onOpen())}
-    >
+    <div className="relative flex items-center gap-3 border border-line-0 bg-ink-1 p-3 text-left transition-colors hover:border-accent has-[:focus-visible]:border-accent">
       <PluginIcon url={plugin ? installedIcon(plugin, page) : pluginFile(entry!, entry!.icon)} name={name} size={44} />
       <div className="min-w-0 flex-1 space-y-0.5">
-        <span className="block truncate text-xs text-text-0">
-          {name}
-          {attention && <span className="chip chip-bad ml-2">needs attention</span>}
+        <span className="flex items-center gap-2 text-xs text-text-0">
+          <button className="min-w-0 cursor-pointer truncate text-left after:absolute after:inset-0" onClick={onOpen}>
+            {name}
+          </button>
+          {attention && <span className="chip chip-bad">needs attention</span>}
+          {entry?.supported === false && <span className="chip chip-bad">needs v{entry.min_printguard}</span>}
         </span>
-        <span className="clamp-2 block text-[0.7rem] leading-snug text-text-2">{description}</span>
+        <span className="clamp-2 block text-xs leading-snug text-text-2">{description}</span>
       </div>
-      {plugin ? <EnableToggle plugin={plugin} /> : <InstallButton entry={entry!} installed={false} />}
+      <span className="relative">{plugin ? <EnableToggle plugin={plugin} /> : <InstallButton entry={entry!} installed={false} />}</span>
     </div>
   );
 }
@@ -172,13 +175,13 @@ function PluginPage({
   author,
   version,
   platforms,
+  needs,
   action,
   media,
   readme,
   fallback,
   manifest,
   origin,
-  onBack,
   meta,
   extra,
   children,
@@ -188,13 +191,13 @@ function PluginPage({
   author: string;
   version: string;
   platforms: string[] | undefined;
+  needs?: string;
   action?: ReactNode;
   media: { src: string; href?: string }[];
-  readme: { text: string; base?: string; skip?: string[]; sources?: Record<string, string> } | null | undefined;
+  readme: { text: string; base?: string; skip?: string[]; sources?: Record<string, string>; imagePrefixes: string[] } | null | undefined;
   fallback: string;
   manifest: PluginManifest;
   origin: string;
-  onBack: () => void;
   meta?: ReactNode;
   extra?: ReactNode;
   children?: ReactNode;
@@ -204,20 +207,20 @@ function PluginPage({
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-3">
-        <button className="btn" onClick={onBack}>
+        <Link to="/settings/plugins" className="btn">
           Back to all plugins
-        </button>
+        </Link>
         {extra}
       </div>
       <div className="flex items-start gap-4">
         <PluginIcon url={icon} name={name} size={64} />
         <div className="min-w-0 flex-1 space-y-1">
-          <h3 className="display text-base font-bold leading-tight">{name}</h3>
-          <span className="block text-[0.7rem] text-text-2">
+          <h3 className="text-base font-bold leading-tight">{name}</h3>
+          <span className="block text-xs text-text-2">
             {author}
             {version && ` · v${version}`}
           </span>
-          <Runs platforms={platforms} />
+          <Runs platforms={platforms} needs={needs} />
         </div>
         {action}
       </div>
@@ -232,7 +235,7 @@ function PluginPage({
                 src={shot.src}
                 alt={`${name} screenshot`}
                 loading="lazy"
-                className="block w-full rounded border border-line-0"
+                className="block w-full border border-line-0"
               />
             </a>
           ))}
@@ -240,21 +243,22 @@ function PluginPage({
       )}
 
       {readme === undefined ? (
-        <span className="block text-[0.7rem] text-text-2">Reading its page…</span>
+        <span className="block text-xs text-text-2">Loading details…</span>
       ) : readme ? (
         <div
-          className="changelog text-[0.78rem]"
+          className="changelog text-xs"
           dangerouslySetInnerHTML={{
             __html: renderMarkdown(readme.text, {
               base: readme.base,
               dropTitle: true,
               skip: readme.skip ?? [],
               sources: readme.sources ?? {},
+              imagePrefixes: readme.imagePrefixes,
             }),
           }}
         />
       ) : (
-        <p className="text-[0.78rem] leading-relaxed text-text-1">{fallback}</p>
+        <p className="text-xs leading-relaxed text-text-1">{fallback}</p>
       )}
 
       {children}
@@ -271,25 +275,33 @@ function InstalledDetail({ plugin, onBack }: { plugin: PluginRecord; onBack: () 
   const send = useStore((s) => s.send);
   const page = useStore((s) => s.pluginPages[plugin.id]);
   const fetchPluginPage = useStore((s) => s.fetchPluginPage);
+  const installPlugin = useStore((s) => s.installPlugin);
   const [fetched, setFetched] = useState<string | null | undefined>(undefined);
   const fromRepo = plugin.source.kind === "github";
   const manifest = plugin.manifest;
   const accepted = manifest.permissions.every((p) => plugin.granted.includes(p));
+  const reconnecting = useStore((s) => s.reconnecting);
+  const updating = useStore((s) => s.isPending("plugin.install"));
 
   useEffect(() => {
-    if (!fromRepo) fetchPluginPage(plugin.id);
-  }, [plugin.id]);
+    if (!fromRepo && !reconnecting) fetchPluginPage(plugin.id);
+  }, [plugin.id, reconnecting]);
 
   useEffect(() => {
     if (!fromRepo) return;
+    setFetched(undefined);
     const stop = new AbortController();
     const url = pluginFile(plugin.source, "README.md");
     if (!url) return setFetched(null);
     fetch(url, { signal: stop.signal })
-      .then(async (answer) => setFetched(answer.ok ? await answer.text() : null))
-      .catch(() => setFetched(null));
+      .then(async (answer) => {
+        if (!stop.signal.aborted) setFetched(answer.ok ? await answer.text() : null);
+      })
+      .catch(() => {
+        if (!stop.signal.aborted) setFetched(null);
+      });
     return () => stop.abort();
-  }, [plugin.id]);
+  }, [plugin.id, plugin.source.ref]);
 
   const origin = fromRepo
     ? `${plugin.source.repo}${plugin.source.path ? `/${plugin.source.path}` : ""} @ ${String(plugin.source.ref).slice(0, 7)}`
@@ -308,11 +320,11 @@ function InstalledDetail({ plugin, onBack }: { plugin: PluginRecord; onBack: () 
       ? undefined
       : fetched === null
         ? null
-        : { text: fetched, base: pluginFile(plugin.source, "README.md") ?? undefined, skip: manifest.media ?? [] }
+        : { text: fetched, base: pluginFile(plugin.source, "README.md") ?? undefined, skip: manifest.media ?? [], imagePrefixes: [repositoryFiles({ repo: plugin.source.repo!, ref: plugin.source.ref! })] }
     : page === undefined
       ? undefined
       : stored
-        ? { text: fromBase64(stored), skip: manifest.media ?? [], sources }
+        ? { text: fromBase64(stored), skip: manifest.media ?? [], sources, imagePrefixes: [] }
         : null;
 
   return (
@@ -328,30 +340,28 @@ function InstalledDetail({ plugin, onBack }: { plugin: PluginRecord; onBack: () 
       fallback={manifest.description}
       manifest={manifest}
       origin={origin}
-      onBack={onBack}
       extra={
-        <button
-          className="btn btn-danger"
-          onClick={() => {
+        <ConfirmButton
+          onConfirm={() => {
             send({ cmd: "plugin.remove", id: plugin.id });
             onBack();
           }}
         >
           Remove
-        </button>
+        </ConfirmButton>
       }
       meta={
         <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className={`chip ${plugin.verified ? "chip-ok" : ""}`}>{plugin.verified ? "verified" : "third party"}</span>
             {fromRepo && (
-              <button className="btn" onClick={() => send({ cmd: "plugin.install", source: { ...plugin.source, ref: plugin.source.branch ?? "HEAD" } })}>
-                Update
+              <button className="btn" disabled={updating} onClick={() => installPlugin({ ...plugin.source, ref: plugin.source.branch ?? "HEAD" })}>
+                {updating ? "Updating…" : "Update"}
               </button>
             )}
           </div>
-          {plugin.failure && <span className="block text-[0.7rem] text-bad">Stopped: {plugin.failure}</span>}
-          {!accepted && <span className="block text-[0.7rem] text-warn">Waiting on permissions you have not accepted.</span>}
+          {plugin.failure && <span className="block text-xs text-bad">Stopped: {plugin.failure}</span>}
+          {!accepted && <span className="block text-xs text-warn">Waiting for you to review and accept its permissions.</span>}
         </div>
       }
     >
@@ -384,7 +394,34 @@ function bareManifest(entry: CatalogueEntry): PluginManifest {
   };
 }
 
-function StoreDetail({ entry, installed, onBack }: { entry: CatalogueEntry; installed: boolean; onBack: () => void }) {
+const listOfText = (value: unknown) => (Array.isArray(value) && value.every((item) => typeof item === "string") ? (value as string[]) : undefined);
+
+const mapOfText = (value: unknown) =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && Object.values(value).every((item) => typeof item === "string")
+    ? (value as Record<string, string>)
+    : undefined;
+
+function readableSignIn(value: unknown): PluginManifest["oauth"] | undefined {
+  const block = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  const addresses = [block.authorize_url, block.token_url];
+  if (!addresses.every((url) => typeof url === "string" && webUrl(url) !== null) || typeof block.label !== "string") return undefined;
+  return { authorize_url: block.authorize_url as string, token_url: block.token_url as string, register_url: "", scopes: [], label: block.label };
+}
+
+function readableManifest(entry: CatalogueEntry, raw: Record<string, unknown>): PluginManifest {
+  const bare = bareManifest(entry);
+  return {
+    ...bare,
+    permissions: listOfText(raw.permissions) ?? bare.permissions,
+    reasons: mapOfText(raw.reasons) ?? bare.reasons,
+    urls: listOfText(raw.urls) ?? bare.urls,
+    provides: mapOfText(raw.provides) ?? bare.provides,
+    consumes: listOfText(raw.consumes) ?? bare.consumes,
+    oauth: readableSignIn(raw.oauth) ?? bare.oauth,
+  };
+}
+
+function StoreDetail({ entry, installed }: { entry: CatalogueEntry; installed: boolean }) {
   const [readme, setReadme] = useState<string | null | undefined>(undefined);
   const [manifest, setManifest] = useState<PluginManifest>(bareManifest(entry));
 
@@ -397,12 +434,16 @@ function StoreDetail({ entry, installed, onBack }: { entry: CatalogueEntry; inst
       return answer.ok ? answer : null;
     };
     grab("README.md")
-      .then(async (answer) => setReadme(answer ? await answer.text() : null))
-      .catch(() => setReadme(null));
+      .then(async (answer) => {
+        if (!stop.signal.aborted) setReadme(answer ? await answer.text() : null);
+      })
+      .catch(() => {
+        if (!stop.signal.aborted) setReadme(null);
+      });
     grab("plugin.json")
       .then(async (answer) => {
         const raw = answer ? await answer.json() : null;
-        if (raw) setManifest({ ...bareManifest(entry), ...raw });
+        if (!stop.signal.aborted && raw && typeof raw === "object") setManifest(readableManifest(entry, raw));
       })
       .catch(() => {});
     return () => stop.abort();
@@ -415,6 +456,7 @@ function StoreDetail({ entry, installed, onBack }: { entry: CatalogueEntry; inst
       author={entry.author ?? ""}
       version={entry.version ?? ""}
       platforms={entry.platforms}
+      needs={entry.supported === false ? entry.min_printguard : undefined}
       action={<InstallButton entry={entry} installed={installed} />}
       media={(entry.media ?? []).flatMap((shot) => {
         const src = pluginFile(entry, shot);
@@ -423,30 +465,41 @@ function StoreDetail({ entry, installed, onBack }: { entry: CatalogueEntry; inst
       readme={
         readme == null
           ? readme
-          : { text: readme, base: pluginFile(entry, "README.md") ?? undefined, skip: entry.media ?? [] }
+          : { text: readme, base: pluginFile(entry, "README.md") ?? undefined, skip: entry.media ?? [], imagePrefixes: [repositoryFiles(entry)] }
       }
       fallback={entry.description ?? ""}
       manifest={manifest}
       origin={`${entry.repo}${entry.path ? `/${entry.path}` : ""} @ ${entry.ref.slice(0, 7)}`}
-      onBack={onBack}
     />
   );
 }
 
 export function PluginsTab() {
-  const { engine, catalogue, fetchCatalogue, installPlugin, isPending, toast } = useStore();
+  const { engine, catalogue, reconnecting, fetchCatalogue, installPlugin, installing, toast } = useStore(
+    useShallow((s) => ({
+      engine: s.engine,
+      catalogue: s.catalogue,
+      reconnecting: s.reconnecting,
+      fetchCatalogue: s.fetchCatalogue,
+      installPlugin: s.installPlugin,
+      installing: s.isPending("plugin.install"),
+      toast: s.toast,
+    })),
+  );
   const [repo, setRepo] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<string | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  const { pluginId: openId } = useParams();
+  const navigate = useNavigate();
+  const setOpenId = (id: string | null) => navigate(id ? `/settings/plugins/${id}` : "/settings/plugins");
   const file = useRef<HTMLInputElement>(null);
   const plugins = engine?.plugins ?? [];
   const labels = engine?.plugin_platforms ?? {};
   const host = engine?.host ?? "";
 
   useEffect(() => {
-    if (catalogue === null) fetchCatalogue();
-  }, []);
+    if (catalogue === null && !reconnecting) fetchCatalogue();
+  }, [reconnecting]);
 
   const items: StoreItem[] = [
     ...(catalogue ?? []).map((entry) => ({ id: entry.id, entry, plugin: plugins.find((p) => p.id === entry.id) })),
@@ -471,25 +524,23 @@ export function PluginsTab() {
   });
 
   const opened = items.find((item) => item.id === openId);
-  if (opened?.plugin) return <InstalledDetail plugin={opened.plugin} onBack={() => setOpenId(null)} />;
+  if (opened?.plugin) return <InstalledDetail key={opened.id} plugin={opened.plugin} onBack={() => setOpenId(null)} />;
   if (opened?.entry) {
-    return <StoreDetail entry={opened.entry} installed={false} onBack={() => setOpenId(null)} />;
+    return <StoreDetail key={opened.id} entry={opened.entry} installed={false} />;
   }
 
   const installFromRepo = () => {
     const source = parseRepo(repo);
     if (!source) return toast("error", `${REPO_HINT}, that did not look like either`);
-    installPlugin(source);
-    setRepo("");
+    if (installPlugin(source)) setRepo("");
   };
 
   return (
     <div className="space-y-4">
       <div>
-        <span className="label block">Plugins</span>
-        <span className="mt-1 block text-[0.7rem] leading-relaxed text-text-2">
-          Third-party code, installed switched off. Verified ones match the catalogue by hash. Read the rest before you
-          enable them.
+        <span className="block text-sm text-text-2">
+          Plugins are third-party code and always install switched off. Verified plugins match PrintGuard's catalogue by
+          hash; check the code before enabling anything else.
         </span>
       </div>
 
@@ -532,19 +583,20 @@ export function PluginsTab() {
         onChange={(event) => setQuery(event.target.value)}
       />
 
-      {catalogue === null ? (
-        <span className="block text-[0.7rem] text-text-2">Loading the catalogue…</span>
-      ) : listed.length === 0 ? (
-        <span className="block text-[0.7rem] text-text-2">
-          {items.length === 0
-            ? "Nothing listed, or the catalogue is unreachable."
-            : needle
-              ? `Nothing matches "${query.trim()}".`
-              : chosen === "installed"
-                ? "Nothing installed yet."
-                : `Nothing listed for ${labels[chosen] ?? chosen}.`}
+      {(catalogue === null || listed.length === 0) && (
+        <span className="block text-xs text-text-2">
+          {catalogue === null
+            ? "Loading the catalogue…"
+            : items.length === 0
+              ? "Nothing listed, or the catalogue is unreachable."
+              : needle
+                ? `Nothing matches "${query.trim()}".`
+                : chosen === "installed"
+                  ? "Nothing installed yet."
+                  : `Nothing listed for ${labels[chosen] ?? chosen}.`}
         </span>
-      ) : (
+      )}
+      {listed.length > 0 && (
         <div className="space-y-2">
           {listed.map((item) => (
             <PluginCard key={item.id} item={item} onOpen={() => setOpenId(item.id)} />
@@ -553,18 +605,19 @@ export function PluginsTab() {
       )}
 
       <span className="label block">Install from anywhere</span>
-      <div className="flex gap-2">
-        <input
-          className="field flex-1"
-          placeholder={REPO_HINT}
-          value={repo}
-          onChange={(event) => setRepo(event.target.value)}
-          onKeyDown={(event) => event.key === "Enter" && installFromRepo()}
-        />
-        <button className="btn whitespace-nowrap" disabled={!repo.trim() || isPending("plugin.install")} onClick={installFromRepo}>
-          {isPending("plugin.install") ? "…" : "Install"}
+      <form
+        className="flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!repo.trim() || installing) return;
+          installFromRepo();
+        }}
+      >
+        <input className="field flex-1" placeholder={REPO_HINT} aria-label="GitHub repository" value={repo} onChange={(event) => setRepo(event.target.value)} />
+        <button type="submit" className="btn whitespace-nowrap" disabled={!repo.trim() || installing}>
+          {installing ? "…" : "Install"}
         </button>
-      </div>
+      </form>
       <div className="flex items-center gap-2">
         <button className="btn" onClick={() => file.current?.click()}>
           Import a .zip
@@ -577,10 +630,16 @@ export function PluginsTab() {
           onChange={async (event) => {
             const chosen = event.target.files?.[0];
             event.target.value = "";
-            if (chosen) installPlugin({ kind: "file", filename: chosen.name }, await readZip(chosen));
+            if (!chosen) return;
+            if (chosen.size > MAX_ZIP_BYTES) return toast("error", `${chosen.name} is over 12 MB, the most a plugin can be`);
+            try {
+              installPlugin({ kind: "file", filename: chosen.name }, await readZip(chosen));
+            } catch {
+              toast("error", `Could not read ${chosen.name}`);
+            }
           }}
         />
-        <span className="text-[0.7rem] text-text-2">A zipped folder with plugin.json and plugin.js or worker.js.</span>
+        <span className="text-xs text-text-2">A .zip containing plugin.json plus plugin.js or worker.js.</span>
       </div>
     </div>
   );

@@ -5,6 +5,7 @@ bridge's aiomqtt session is a thin wrapper around."""
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,7 +22,9 @@ def _monitor(**overrides: Any) -> dict[str, Any]:
         "camera_id": "cam1",
         "printer_id": "",
         "enabled": True,
+        "override": None,
         "alert": None,
+        "detecting": True,
         "watching": True,
     }
     return {**base, **overrides}
@@ -63,15 +66,17 @@ def test_discovery_config_is_device_based_and_well_formed() -> None:
         assert component["p"]
         assert component["unique_id"].startswith("printguard_abc12345_")
     assert config["components"]["defect"]["device_class"] == "problem"
-    assert config["components"]["enabled"]["command_topic"] == "printguard/monitor/abc12345/enabled/set"
+    assert config["components"]["detection"]["command_topic"] == "printguard/monitor/abc12345/detection/set"
 
 
 def test_discovery_config_omits_printer_entities_without_a_printer() -> None:
     monitor_only = mqtt.discovery_config(_monitor(), None, "2.2.0", "printguard")
-    assert "pause" not in monitor_only["components"]
-    assert "progress" not in monitor_only["components"]
+    assert {"pause", "progress", "enabled"}.isdisjoint(monitor_only["components"]), "Auto-detect follows a printer, so it needs one"
     with_printer = mqtt.discovery_config(_monitor(printer_id="prn1"), _printer(), "2.2.0", "printguard")
-    assert {"pause", "resume", "cancel", "progress", "printer_status"} <= set(with_printer["components"])
+    assert {"pause", "resume", "cancel", "progress", "printer_status", "enabled"} <= set(with_printer["components"])
+    auto_detect = with_printer["components"]["enabled"]
+    assert (auto_detect["name"], auto_detect["unique_id"]) == ("Auto-detect", "printguard_abc12345_enabled"), "the entity keeps the id it had as Enabled"
+    assert auto_detect["command_topic"] == "printguard/monitor/abc12345/enabled/set"
     action_topic = "printguard/monitor/abc12345/printer_action/set"
     assert with_printer["components"]["pause"]["command_topic"] == action_topic
     assert with_printer["components"]["pause"]["payload_press"] == "pause"
@@ -100,7 +105,11 @@ def test_monitor_state_phase_and_score() -> None:
     assert mqtt.monitor_state(_monitor(result={"score": 0.5, "ts": 1.0}), None)["score"] == 50.0
     assert mqtt.monitor_state(_monitor(result={"score": 0.42, "ts": 1.0}), None)["score"] == 42.0
     assert mqtt.monitor_state(_monitor(enabled=False), None)["state"] == "disabled"
+    assert mqtt.monitor_state(_monitor(override=False), None)["state"] == "disabled", "a monitor stopped by hand is off"
+    assert mqtt.monitor_state(_monitor(enabled=False, override=True), None)["state"] == "watching", "one started by hand is on"
     assert mqtt.monitor_state(_monitor(watching=False), None)["state"] == "idle"
+    assert mqtt.monitor_state(_monitor(), None)["detection"] == "on"
+    assert mqtt.monitor_state(_monitor(detecting=False), None)["detection"] == "off"
     triggered = mqtt.monitor_state(
         _monitor(alert={"score": 0.9, "action": "pause", "ts": 1.0}, result={"score": 0.9, "ts": 1.0}),
         None,
@@ -136,12 +145,15 @@ def test_state_changed_damps_score_drift_but_not_transitions() -> None:
     assert mqtt.state_changed(printing, paused)
 
 
-def test_route_command_maps_enabled_switch() -> None:
+def test_route_command_maps_the_detection_and_auto_detect_switches() -> None:
     monitors = [_monitor()]
     on = mqtt.route_command("printguard/monitor/abc12345/enabled/set", "ON", monitors)
     assert on == {"cmd": "monitor.update", "id": "abc12345", "patch": {"enabled": True}}
     off = mqtt.route_command("printguard/monitor/abc12345/enabled/set", "off", monitors)
     assert off["patch"] == {"enabled": False}
+    start = mqtt.route_command("printguard/monitor/abc12345/detection/set", "ON", monitors)
+    assert start == {"cmd": "monitor.update", "id": "abc12345", "patch": {"override": True}}
+    assert mqtt.route_command("printguard/monitor/abc12345/detection/set", "off", monitors)["patch"] == {"override": False}
 
 
 def test_route_command_maps_printer_actions_only_with_a_printer() -> None:
@@ -179,10 +191,12 @@ class FakeBroker:
 
     def __init__(self) -> None:
         self.identifiers: list[str] = []
+        self.passwords: list[str | None] = []
         self.published: list[tuple[str, Any, bool]] = []
 
     def client(self, **options: Any) -> "FakeBroker":
         self.identifiers.append(options["identifier"])
+        self.passwords.append(options["password"])
         return self
 
     async def __aenter__(self) -> "FakeBroker":
@@ -191,7 +205,7 @@ class FakeBroker:
     async def __aexit__(self, *_: Any) -> None:
         return None
 
-    async def publish(self, topic: str, payload: Any, qos: int = 0, retain: bool = False) -> None:
+    async def publish(self, topic: str, payload: Any, qos: int = 0, retain: bool = False, timeout: float | None = None) -> None:
         self.published.append((topic, payload, retain))
 
     async def subscribe(self, *_: Any, **__: Any) -> None:
@@ -227,6 +241,87 @@ async def _until(condition) -> None:
     async with asyncio.timeout(2):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+class CommandedBroker(FakeBroker):
+    """A broker that delivers Home Assistant's button presses, then goes quiet."""
+
+    def __init__(self, topics: list[str]) -> None:
+        super().__init__()
+        self._waiting = [SimpleNamespace(topic=topic, payload=b"on", retain=False) for topic in topics]
+
+    async def __anext__(self) -> Any:
+        if self._waiting:
+            return self._waiting.pop(0)
+        await asyncio.Event().wait()
+
+
+async def test_commands_behind_a_slow_printer_run_side_by_side_and_in_order_for_one_monitor(monkeypatch) -> None:
+    """The loop awaited each command in turn, so a burst of presses ran late and one after another."""
+    engine = Engine(FakePlatform())
+    await engine.start()
+    await engine.handle({"cmd": "camera.add", "name": "cam", "source": {"kind": "fake", "fps": 10.0}})
+    for name in ("Left", "Middle", "Right"):
+        await engine.handle({"cmd": "monitor.add", "monitor": {"name": name, "camera_id": next(iter(engine.cameras.items))}})
+    left, middle, right = list(engine.monitors)
+    topics = [f"printguard/monitor/{monitor}/enabled/set" for monitor in (left, middle, right, left)]
+    broker = CommandedBroker(topics)
+    monkeypatch.setattr(mqtt.aiomqtt, "Client", broker.client)
+    steps: list[tuple[str, str]] = []
+
+    async def slow_request(command: dict[str, Any]) -> list[dict[str, Any]]:
+        steps.append(("start", command["id"]))
+        await asyncio.sleep(0.3)
+        steps.append(("end", command["id"]))
+        return []
+
+    monkeypatch.setattr(engine, "request", slow_request)
+    bridge = mqtt.MqttBridge(engine, lambda: {"enabled": True, "host": "broker"})
+    bridge.start()
+    try:
+        began = asyncio.get_running_loop().time()
+        await _until(lambda: len([step for step in steps if step[0] == "end"]) == 4)
+        took = asyncio.get_running_loop().time() - began
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+    assert took < 0.9, f"four commands took {took:.2f} s, one after the other"
+    assert [step for step in steps if step[1] == left] == [("start", left), ("end", left)] * 2, "a monitor's presses overlapped"
+    assert steps[:3] == [("start", left), ("start", middle), ("start", right)]
+
+
+async def test_a_retained_command_is_not_run(monkeypatch) -> None:
+    """The broker replays one on every connect, so a retained cancel ended the print after each restart."""
+    engine = Engine(FakePlatform())
+    await engine.start()
+    await engine.handle({"cmd": "camera.add", "name": "cam", "source": {"kind": "fake", "fps": 10.0}})
+    await engine.handle({"cmd": "printer.add", "printer": {"name": "P", "provider": "octoprint", "config": {"base_url": "http://op", "api_key": "k"}}})
+    camera_id, printer_id = next(iter(engine.cameras.items)), next(iter(engine.printers.items))
+    await engine.handle({"cmd": "monitor.add", "monitor": {"name": "M", "camera_id": camera_id, "printer_id": printer_id}})
+    monitor_id = next(iter(engine.monitors))
+    broker = CommandedBroker([])
+    broker._waiting = [
+        SimpleNamespace(topic=f"printguard/monitor/{monitor_id}/printer_action/set", payload=b"cancel", retain=True),
+        SimpleNamespace(topic=f"printguard/monitor/{monitor_id}/printer_action/set", payload=b"pause", retain=False),
+    ]
+    monkeypatch.setattr(mqtt.aiomqtt, "Client", broker.client)
+    ran: list[dict[str, Any]] = []
+
+    async def record(command: dict[str, Any]) -> list[dict[str, Any]]:
+        ran.append(command)
+        return []
+
+    monkeypatch.setattr(engine, "request", record)
+    bridge = mqtt.MqttBridge(engine, lambda: {"enabled": True, "host": "broker"})
+    bridge.start()
+    try:
+        await _until(lambda: ran)
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+    assert ran == [{"cmd": "printer.action", "id": printer_id, "action": "pause"}]
 
 
 async def test_a_bridge_that_stops_tells_home_assistant_the_hub_is_offline(monkeypatch) -> None:
@@ -281,6 +376,50 @@ async def test_a_removed_monitor_leaves_nothing_retained_even_when_the_bridge_wa
         await engine.stop()
 
 
+async def test_unlinking_a_printer_tells_home_assistant_to_drop_its_entities(monkeypatch) -> None:
+    """Home Assistant keeps a component a newer config leaves out, so the buttons stayed behind and did nothing."""
+    import json
+
+    broker, engine, bridge = await _bridged(monkeypatch, {"enabled": True, "host": "broker"})
+
+    def configs() -> list[dict[str, Any]]:
+        return [json.loads(payload)["components"] for topic, payload, _ in broker.published if topic.endswith("/config") and payload]
+
+    try:
+        await engine.handle({"cmd": "camera.add", "name": "cam", "source": {"kind": "fake", "fps": 10.0}})
+        await engine.handle({"cmd": "printer.add", "printer": {"name": "P", "provider": "octoprint", "config": {"base_url": "http://printer", "api_key": "k"}}})
+        printer_id = next(iter(engine.printers.items))
+        await engine.handle({"cmd": "monitor.add", "monitor": {"name": "M", "camera_id": next(iter(engine.cameras.items)), "printer_id": printer_id}})
+        monitor_id = next(iter(engine.monitors))
+        await _until(lambda: configs() and "pause" in configs()[-1])
+        linked = configs()[-1]
+        printer_parts = {key: {"p": part["p"]} for key, part in linked.items() if key not in ("defect", "score", "phase", "detection", "snapshot")}
+        assert {"printer_status", "progress", "pause", "resume", "cancel", "enabled"} <= set(printer_parts)
+
+        await engine.handle({"cmd": "monitor.update", "id": monitor_id, "patch": {"printer_id": ""}})
+        await _until(lambda: "pause" not in configs()[-1])
+        removal, settled = configs()[-2:]
+        assert {key: part for key, part in removal.items() if key in printer_parts} == printer_parts
+        assert set(settled) == {"defect", "score", "phase", "detection", "snapshot"} == set(removal) - set(printer_parts)
+
+        published = len(configs())
+        await engine.handle({"cmd": "monitor.update", "id": monitor_id, "patch": {"name": "Renamed"}})
+        await _until(lambda: len(configs()) > published)
+        assert len(configs()) == published + 1, "the removal goes out once"
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+
+def test_the_bridge_queues_only_the_events_it_acts_on() -> None:
+    """Every plugin socket frame and warning used to wait behind a slow broker."""
+    bridge = mqtt.MqttBridge(SimpleNamespace(), dict)
+    for kind in ("socket", "warning", "http", "alert"):
+        bridge._sink({"event": kind})
+
+    assert list(bridge._queue._events) == [{"event": "alert"}]
+
+
 async def test_a_bridge_survives_settings_it_cannot_use(monkeypatch) -> None:
     config: dict[str, Any] = {"enabled": True, "host": "broker", "port": "abc"}
     broker, engine, bridge = await _bridged(monkeypatch, config)
@@ -324,6 +463,30 @@ async def test_a_dead_broker_warns_once_and_again_when_it_is_back(monkeypatch) -
     ]
 
 
+async def test_a_broker_that_drops_the_session_is_reported_with_its_reason(monkeypatch) -> None:
+    """The command loop's task group wrapped it, so the warning read "unhandled errors in a TaskGroup (1 sub-exception)"."""
+
+    class Dropping(FakeBroker):
+        async def __anext__(self) -> Any:
+            raise mqtt.aiomqtt.MqttError("Disconnected during message iteration")
+
+    broker = Dropping()
+    monkeypatch.setattr(mqtt.aiomqtt, "Client", broker.client)
+    monkeypatch.setattr(mqtt, "RECONNECT_DELAY_S", 0.01)
+    engine = Engine(FakePlatform())
+    await engine.start()
+    bridge = mqtt.MqttBridge(engine, lambda: {"enabled": True, "host": "broker"})
+    bridge.start()
+    try:
+        await _until(lambda: any(event["event"] == "warning" for event in engine.recent_events()))
+        warnings = [event["message"] for event in engine.recent_events() if event["event"] == "warning"]
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+    assert warnings[0] == "Home Assistant MQTT unavailable: Disconnected during message iteration"
+
+
 async def test_settings_refuse_an_mqtt_port_that_is_not_one() -> None:
     engine = Engine(FakePlatform())
     await engine.start()
@@ -356,7 +519,7 @@ async def test_a_bridge_stops_when_the_broker_has_already_gone(monkeypatch: pyte
     """A stop that waited on telling a dead broker the hub is offline would hold the whole shutdown up."""
 
     class Gone(FakeBroker):
-        async def publish(self, topic: str, payload: Any, qos: int = 0, retain: bool = False) -> None:
+        async def publish(self, topic: str, payload: Any, qos: int = 0, retain: bool = False, timeout: float | None = None) -> None:
             if payload == "offline":
                 raise mqtt.aiomqtt.MqttError("broker gone")
             await super().publish(topic, payload, qos, retain)
@@ -372,3 +535,101 @@ async def test_a_bridge_stops_when_the_broker_has_already_gone(monkeypatch: pyte
         await asyncio.wait_for(bridge.stop(), 2)
     finally:
         await engine.stop()
+
+
+async def test_a_command_that_times_out_says_what_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Sends(FakeBroker):
+        async def __anext__(self) -> Any:
+            if getattr(self, "sent", False):
+                await asyncio.Event().wait()
+            self.sent = True
+            await asyncio.sleep(0.2)
+            return SimpleNamespace(topic=f"printguard/monitor/{monitor_id}/enabled/set", payload=b"ON", retain=False)
+
+    broker = Sends()
+    monkeypatch.setattr(mqtt.aiomqtt, "Client", broker.client)
+    engine = Engine(FakePlatform())
+    await engine.start()
+    await engine.handle({"cmd": "camera.add", "name": "cam", "source": {"kind": "fake", "fps": 10.0}})
+    await engine.handle({"cmd": "monitor.add", "monitor": {"name": "m", "camera_id": next(iter(engine.cameras.items))}})
+    monitor_id = next(iter(engine.monitors))
+
+    async def timed_out(command: dict[str, Any], **_: Any) -> list[dict[str, Any]]:
+        raise TimeoutError
+
+    monkeypatch.setattr(engine, "request", timed_out)
+    bridge = mqtt.MqttBridge(engine, lambda: {"enabled": True, "host": "broker"})
+    bridge.start()
+    try:
+        await _until(lambda: any(e["event"] == "error" for e in engine.recent_events()))
+        assert [e["message"] for e in engine.recent_events() if e["event"] == "error"] == ["Home Assistant command failed: TimeoutError"]
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+
+def _warnings(engine: Engine) -> list[tuple[str, bool]]:
+    return [(event["message"], event["recovered"]) for event in engine.recent_events() if event["event"] == "warning"]
+
+
+async def test_a_broker_that_takes_the_connection_but_refuses_the_subscription_warns_once(monkeypatch) -> None:
+    """Each attempt connected, cleared the outage and said reconnected, then failed and said unavailable again."""
+    broker, engine, bridge = await _bridged(monkeypatch, {"enabled": True, "host": "broker"})
+
+    async def refuse(*_: Any, **__: Any) -> None:
+        raise mqtt.aiomqtt.MqttError("Could not subscribe")
+
+    attempts = 0
+
+    def connect(**options: Any) -> FakeBroker:
+        nonlocal attempts
+        attempts += 1
+        return broker.client(**options)
+
+    monkeypatch.setattr(mqtt.aiomqtt, "Client", connect)
+    monkeypatch.setattr(broker, "subscribe", refuse)
+    try:
+        await _until(lambda: attempts > 5)
+        warnings = _warnings(engine)
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+    assert warnings == [("Home Assistant MQTT unavailable: Could not subscribe", False)]
+
+
+@pytest.mark.parametrize("setting", ["base_topic", "discovery_prefix"])
+@pytest.mark.parametrize("topic", ["print+guard", "a/#"])
+async def test_a_topic_with_a_wildcard_is_a_bad_setting_reported_once_and_never_connected(monkeypatch, setting: str, topic: str) -> None:
+    config: dict[str, Any] = {"enabled": True, "host": "broker", setting: topic}
+    broker, engine, bridge = await _bridged(monkeypatch, config)
+    try:
+        await _until(lambda: _warnings(engine))
+        await asyncio.sleep(0.1)
+        warnings = _warnings(engine)
+        assert warnings == [(f"Home Assistant MQTT unavailable: MQTT {setting} cannot contain + or #", False)]
+        assert not broker.identifiers, "the bridge connected with a topic the broker client refuses to publish to"
+
+        config[setting] = "printguard"
+        await _until(lambda: ONLINE in broker.published)
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+
+async def test_the_bridge_signs_in_with_the_password_the_snapshot_leaves_out(monkeypatch) -> None:
+    """The bridge hears the same redacted state as every transport, so the password has to come from the settings."""
+    broker, engine, bridge = await _bridged(monkeypatch, {})
+    bridge._get_config = lambda: engine.settings["mqtt"]
+    try:
+        await engine.handle({"cmd": "settings.update", "patch": {"mqtt": {"enabled": True, "host": "broker", "password": "mq-s3cret-pass"}}})
+        await _until(lambda: ONLINE in broker.published)
+        shown = engine.state_event()
+        await engine.handle({"cmd": "settings.update", "patch": {"mqtt": {**shown["settings"]["mqtt"], "username": "pg"}}})
+        await _until(lambda: broker.published.count(ONLINE) == 2)
+    finally:
+        await bridge.stop()
+        await engine.stop()
+
+    assert "password" not in shown["settings"]["mqtt"] and shown["secrets_set"]["mqtt"] == ["password"]
+    assert broker.passwords == ["mq-s3cret-pass", "mq-s3cret-pass"]

@@ -4,8 +4,8 @@ Bambu Lab printers expose no local HTTP control surface: state and control
 travel over MQTT/TLS on port 8883, authenticated with the LAN access code.
 
 The user must enable LAN Only Mode and then Developer Mode on the printer
-(Settings > Network) - Developer Mode is what opens the MQTT channel on
-current firmware. The access code is shown on that screen; the serial
+(Settings > Network) - Developer Mode is what lets a command through on
+current firmware, while the printer reports its state without it. The access code is shown on that screen; the serial
 number is under Settings > Device.
 
 A sliced 3mf reaches the printer over FTPS on port 990, implicit TLS with the
@@ -24,7 +24,9 @@ Printer-side setup (LAN Only Mode, Developer Mode): https://wiki.bambulab.com/en
 Protocol reference: https://github.com/Doridian/OpenBambuAPI/blob/main/mqtt.md
 TLS and command shapes mirror the bambulabs_api client:
 https://github.com/acse-ci223/bambulabs_api/blob/main/bambulabs_api/mqtt_client.py
-Connection handling, the silence limit and the H2 file URL mirror ha-bambulab:
+Connection handling and the silence limit mirror ha-bambulab, which also hands
+the H2 series its file as an FTP URL and lists the X1, P1 and A1 series as the
+ones that take a path on the SD card:
 https://github.com/greghesp/ha-bambulab/tree/main/custom_components/bambu_lab
 """
 
@@ -42,12 +44,14 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, Callable
 
 import paho.mqtt.client as mqtt
 
-from ..gcode import plate_gcode
-from .base import DeviceAction, DeviceState, DeviceStatus, Heater, HttpFn, IntegrationAdapter
+from ..gcode import plate_name
+from .base import DeviceAction, DeviceState, DeviceStatus, Heater, HttpFn, IntegrationAdapter, PrintOutcome
 
 _PORT = 8883
 _FTP_PORT = 990
@@ -56,26 +60,36 @@ _CAMERA_PORT = 6000
 _USERNAME = "bblp"
 _CONNECT_TIMEOUT_S = 5.0
 _REPLY_TIMEOUT_S = 5.0
+_STORED_REPLY_TIMEOUT_S = 60.0
+"""How long the printer may take to confirm a stored file, since it answers after flushing the whole of it to the SD card."""
 _DEADLINE_S = 12.0
-_UPLOAD_DEADLINE_S = 300.0
 _KEEPALIVE_S = 30
 _SILENCE_LIMIT_S = 60.0
+_THREADS = ThreadPoolExecutor(max_workers=16, thread_name_prefix="bambu")
+"""Every blocking call into the printer, so printers that are switched off hold these threads and never the default pool inference shares."""
 
 _STATUS_MAP = {
     "running": DeviceStatus.PRINTING,
-    "prepare": DeviceStatus.PRINTING,
+    "prepare": DeviceStatus.PREPARING,
     "pause": DeviceStatus.PAUSED,
     "idle": DeviceStatus.IDLE,
     "finish": DeviceStatus.IDLE,
     "failed": DeviceStatus.IDLE,
 }
+_UNCLAIMED_STAGES = (0, -1, 255)
+"""The stg_cur while no start-code step is running: printing, none claimed on an H2S, or before the first step and on the last layer. The P2S start code also claims 255 between two steps."""
+_FIRST_CLAIM_S = 60.0
+"""How long a running job that has claimed no start-code step yet stays preparing. Stock start code claims its first within about 15 s, after the chime and bed moves."""
+_CANCELLED = 0x0300400C
+"""The print_error a FAILED job carries when it was cancelled, the HMS code Bambu names "Printing was cancelled"."""
 
 _COMMANDS = {DeviceAction.PAUSE: "pause", DeviceAction.RESUME: "resume", DeviceAction.CANCEL: "stop"}
 _HEATER_GCODE = {"nozzle": "M104", "bed": "M140"}
 
 _PUSHALL = {"pushing": {"sequence_id": "0", "command": "pushall", "version": 1, "push_target": 1}}
 _GET_VERSION = {"info": {"sequence_id": "0", "command": "get_version"}}
-_FTP_URL_PRODUCTS = {"Bambu Lab H2C", "Bambu Lab H2D", "Bambu Lab H2S"}
+_SDCARD_URL_SERIES = ("Bambu Lab X1", "Bambu Lab P1", "Bambu Lab A1")
+"""The models handed a file as a path on the SD card. Every later one is handed an FTP URL."""
 _PROJECT_FILE = {
     "sequence_id": "0",
     "command": "project_file",
@@ -100,6 +114,10 @@ def _tls_context() -> ssl.SSLContext:
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     return context
+
+
+async def _blocking(call: Callable[..., Any], *args: Any) -> Any:
+    return await asyncio.get_running_loop().run_in_executor(_THREADS, call, *args)
 
 
 class _Session:
@@ -204,24 +222,39 @@ class _Session:
         self._full.clear()
 
     def _on_message(self, _client: mqtt.Client, _userdata: Any, message: mqtt.MQTTMessage) -> None:
+        """Reads a report, ignoring one that is not the shape a printer sends.
+
+        paho raises what a callback raises on its network thread, which ends
+        the thread and leaves the connection looking live with nothing read.
+        """
         try:
             payload = json.loads(message.payload)
-        except ValueError:
+            self._heard_at = time.monotonic()
+            for body in payload.values():
+                if not isinstance(body, dict):
+                    continue
+                command = body.get("command")
+                if command == "push_status":
+                    self._report.update(body)
+                    if "gcode_state" in self._report:
+                        self._full.set()
+                elif command == "get_version":
+                    self._product = next((m["product_name"] for m in body.get("module") or [] if m.get("product_name")), "")
+                    self._versioned.set()
+                elif echoes := self._echoes.get((command, body.get("sequence_id"))):
+                    echoes.put(body)
+        except (ValueError, TypeError, AttributeError):
             return
-        self._heard_at = time.monotonic()
-        for body in payload.values():
-            if not isinstance(body, dict):
-                continue
-            command = body.get("command")
-            if command == "push_status":
-                self._report.update(body)
-                if "gcode_state" in self._report:
-                    self._full.set()
-            elif command == "get_version":
-                self._product = next((m["product_name"] for m in body.get("module") or [] if m.get("product_name")), "")
-                self._versioned.set()
-            elif echoes := self._echoes.get((command, body.get("sequence_id"))):
-                echoes.put(body)
+
+
+@dataclass
+class _Start:
+    """How far one job has got through its start code, from PREPARE until it prints."""
+
+    stage: int | None
+    claimed: bool = False
+    running_since: float | None = None
+    printing: bool = False
 
 
 class BambuAdapter(IntegrationAdapter):
@@ -232,8 +265,8 @@ class BambuAdapter(IntegrationAdapter):
     docs_url = "https://github.com/Doridian/OpenBambuAPI/blob/main/mqtt.md"
     setup_url = "https://wiki.bambulab.com/en/knowledge-sharing/enable-lan-mode"
     setup_hint = (
-        "On the printer, enable LAN Only Mode then Developer Mode (Settings > Network) to open the MQTT "
-        "channel. The access code is shown there; the serial number is under Settings > Device."
+        "On the printer, enable LAN Only Mode and Developer Mode (Settings > Network) so PrintGuard "
+        "can pause prints. The access code is shown there, and the serial number is under Settings > Device."
     )
     experimental = False
     formats = ("3mf",)
@@ -256,6 +289,8 @@ class BambuAdapter(IntegrationAdapter):
     def __init__(self) -> None:
         self._sessions: dict[tuple[str, str, str], _Session] = {}
         self._session_locks: dict[tuple[str, str, str], threading.Lock] = {}
+        self._reported: set[tuple[str, str, str]] = set()
+        self._starts: dict[tuple[str, str, str], _Start] = {}
 
     async def fetch_state(self, http: HttpFn, config: dict[str, Any]) -> DeviceState:
         """Normalises gcode_state from the printer's latest merged report.
@@ -264,25 +299,75 @@ class BambuAdapter(IntegrationAdapter):
         remaining time is in minutes. A printer with no full report on a live
         connection is offline. FAILED is how the printer reports a job that was
         cancelled or gave up, and it holds that until the next job starts while
-        being as ready for one as after FINISH, so both read as idle. A fault
-        the printer stops for mid-job is reported as PAUSE.
+        being as ready for one as after FINISH, so both read as idle. Only its
+        print_error tells the two apart, so a FAILED job reads as cancelled when
+        that is the cancellation code and as nothing otherwise. A fault the
+        printer stops for mid-job is reported as PAUSE.
+
+        PREPARE is the file downloading, and the start code then runs under
+        RUNNING, so a job reads as preparing through both until it prints, at
+        0% since mc_percent is stale or counts the start code.
         """
-        loop = asyncio.get_running_loop()
-        report = await asyncio.wait_for(loop.run_in_executor(None, self._pull_report, config), _DEADLINE_S)
+        report = await asyncio.wait_for(_blocking(self._pull_report, config), _DEADLINE_S)
         if not report:
             return DeviceState(DeviceStatus.OFFLINE)
-        matched = _STATUS_MAP.get(str(report.get("gcode_state", "")).lower(), DeviceStatus.UNKNOWN)
-        progress = float(report.get("mc_percent") or 0.0)
+        state = str(report.get("gcode_state", "")).lower()
+        status = _STATUS_MAP.get(state, DeviceStatus.UNKNOWN)
+        if status in (DeviceStatus.PREPARING, DeviceStatus.PRINTING):
+            status = self._through_start_code(self.connection_key(config), status, report)
+        elif status is DeviceStatus.IDLE:
+            self._starts.pop(self.connection_key(config), None)
         job = report.get("subtask_name") or report.get("gcode_file") or None
         remaining = report.get("mc_remaining_time")
+        cancelled = state == "failed" and report.get("print_error") == _CANCELLED
         return DeviceState(
-            matched,
-            progress,
+            status,
+            float(report.get("mc_percent") or 0.0),
             job,
             remaining_s=int(remaining) * 60 if remaining is not None else None,
             nozzle=Heater.reported(report.get("nozzle_temper"), report.get("nozzle_target_temper")),
             bed=Heater.reported(report.get("bed_temper"), report.get("bed_target_temper")),
+            outcome=PrintOutcome.FINISHED if state == "finish" else PrintOutcome.CANCELLED if cancelled else None,
         )
+
+    def _through_start_code(self, key: tuple[str, str, str], status: DeviceStatus, report: dict[str, Any]) -> DeviceStatus:
+        """Holds a job as preparing from PREPARE until it prints, and as printing from then until it ends.
+
+        The start code claims each step in stg_cur and claims 0 as it hands
+        over to the first layer, whose layer change sets layer_num to 1, and
+        either ends preparing. Before its first claim stg_cur is unclaimed, or
+        still the last job's step after a cancel, so only a change counts as a
+        claim. A job seen first while running prepares only if a step is
+        claimed before its first layer. Anything that says less, a missing
+        field, a layer_num the P1 and A1 kept from the last job or a start code
+        that claims nothing for a minute, reads as printing, since failing
+        towards watching is the safe direction.
+
+        Args:
+            key: The printer's connection.
+            status: The status gcode_state reads as.
+            report: The printer's merged report.
+
+        Returns:
+            Preparing or printing.
+        """
+        stage = report.get("stg_cur") if type(report.get("stg_cur")) is int else None
+        layer = report.get("layer_num") if type(report.get("layer_num")) is int else None
+        claimed = stage is not None and stage not in _UNCLAIMED_STAGES
+        start = self._starts.get(key)
+        if start is None and status is DeviceStatus.PREPARING:
+            start = self._starts[key] = _Start(stage)
+        elif start is None:
+            start = self._starts[key] = _Start(stage, claimed, printing=not claimed or layer != 0)
+        if status is DeviceStatus.PRINTING and not start.printing:
+            now = time.monotonic()
+            if stage != start.stage:
+                start.stage, start.claimed = stage, start.claimed or claimed
+            if start.running_since is None:
+                start.running_since = now
+            unclaimed_for = 0.0 if start.claimed else now - start.running_since
+            start.printing = stage is None or layer != 0 or (start.claimed and stage == 0) or unclaimed_for > _FIRST_CLAIM_S
+        return DeviceStatus.PRINTING if start.printing else DeviceStatus.PREPARING
 
     async def send(self, http: HttpFn, config: dict[str, Any], action: DeviceAction) -> None:
         """Publishes a pause/resume/stop command to the request topic.
@@ -292,14 +377,12 @@ class BambuAdapter(IntegrationAdapter):
                 answers that it failed, as it does with Developer Mode off.
         """
         payload = {"print": {"sequence_id": "0", "command": _COMMANDS[action], "param": ""}}
-        loop = asyncio.get_running_loop()
-        await asyncio.wait_for(loop.run_in_executor(None, self._publish, config, payload), _DEADLINE_S)
+        await asyncio.wait_for(_blocking(self._publish, config, payload), _DEADLINE_S)
 
     async def heat(self, http: HttpFn, config: dict[str, Any], heater: str, target: float) -> None:
         """Sets a heater target with the M104 or M140 line Bambu Studio sends over gcode_line."""
         payload = {"print": {"sequence_id": "0", "command": "gcode_line", "param": f"{_HEATER_GCODE[heater]} S{target:g}\n"}}
-        loop = asyncio.get_running_loop()
-        await asyncio.wait_for(loop.run_in_executor(None, self._publish, config, payload), _DEADLINE_S)
+        await asyncio.wait_for(_blocking(self._publish, config, payload), _DEADLINE_S)
 
     async def print_file(self, http: HttpFn, config: dict[str, Any], filename: str, data: bytes) -> None:
         """Uploads a sliced 3mf to the SD card over FTPS and prints its first plate.
@@ -307,22 +390,24 @@ class BambuAdapter(IntegrationAdapter):
         The print carries the settings sliced into the file. Bed levelling is
         left on and the flow and vibration calibrations off, and the filament
         comes from the external spool, since a file says nothing about the AMS
-        it was sliced against. The H2 series is handed the file as an FTP URL
-        and every other model as a path on the SD card.
+        it was sliced against. The X1, P1 and A1 series, and a printer that
+        does not name its model, are handed the file as a path on the SD card
+        and every other model as an FTP URL. The upload has no
+        deadline of its own, since a large file to a slow printer takes as
+        long as it takes and each step of it times out on its socket.
         """
-        plate, _ = plate_gcode(data)
-        loop = asyncio.get_running_loop()
-        await asyncio.wait_for(loop.run_in_executor(None, self._upload, config, filename, data), _UPLOAD_DEADLINE_S)
-        product = await asyncio.wait_for(loop.run_in_executor(None, self._product, config), _DEADLINE_S)
+        plate = await asyncio.to_thread(plate_name, data)
+        await _blocking(self._upload, config, filename, data)
+        product = await asyncio.wait_for(_blocking(self._product, config), _DEADLINE_S)
         payload = {
             "print": {
                 **_PROJECT_FILE,
-                "param": f"Metadata/plate_{plate}.gcode",
-                "url": f"ftp:///{filename}" if product in _FTP_URL_PRODUCTS else f"file:///sdcard/{filename}",
+                "param": plate,
+                "url": f"file:///sdcard/{filename}" if not product or product.startswith(_SDCARD_URL_SERIES) else f"ftp:///{filename}",
                 "subtask_name": filename.rsplit(".", 1)[0],
             }
         }
-        await asyncio.wait_for(loop.run_in_executor(None, self._publish, config, payload), _DEADLINE_S)
+        await asyncio.wait_for(_blocking(self._publish, config, payload), _DEADLINE_S)
 
     async def cameras(self, http: HttpFn, config: dict[str, Any]) -> list[dict[str, Any]]:
         """Exposes the chamber camera over whichever transport the model serves.
@@ -337,18 +422,17 @@ class BambuAdapter(IntegrationAdapter):
         access_code = str(config.get("access_code", ""))
         if not host:
             return []
-        loop = asyncio.get_running_loop()
-        fingerprint = await loop.run_in_executor(None, self._rtsps_fingerprint, host)
+        fingerprint = await _blocking(self._rtsps_fingerprint, host)
         if fingerprint:
             url = f"rtsps://{_USERNAME}:{access_code}@{host}:{_RTSP_PORT}/streaming/live/1"
             return [{"key": "chamber", "name": "Chamber camera", "source": {"kind": "url", "url": url, "fingerprint": fingerprint}}]
-        if await loop.run_in_executor(None, self._port_open, host, _CAMERA_PORT):
+        if await _blocking(self._port_open, host, _CAMERA_PORT):
             return [{"key": "chamber", "name": "Chamber camera", "source": {"kind": "bambu", "host": host, "access_code": access_code}}]
         return []
 
     async def close(self, config: dict[str, Any] | None = None) -> None:
         """Disconnects one printer's MQTT session, or every session."""
-        await asyncio.to_thread(self._drop, config)
+        await _blocking(self._drop, config)
 
     def _rtsps_fingerprint(self, host: str) -> str | None:
         context = _tls_context()
@@ -398,12 +482,15 @@ class BambuAdapter(IntegrationAdapter):
 
                 ftplib unwraps TLS first, which the printer does not answer, so
                 the wait times out after the file is stored. ha-bambulab and
-                bambulabs_api both close the socket instead.
+                bambulabs_api both close the socket instead. The printer confirms
+                the file once it has written it, which takes longer than any
+                other reply on the control channel.
                 """
                 self.voidcmd("TYPE I")
                 with self.transfercmd(cmd, rest) as conn:
                     while chunk := fp.read(blocksize):
                         conn.sendall(chunk)
+                self.sock.settimeout(_STORED_REPLY_TIMEOUT_S)
                 return self.voidresp()
 
         ftps = ImplicitFtps(context=context, timeout=_CONNECT_TIMEOUT_S)
@@ -455,12 +542,24 @@ class BambuAdapter(IntegrationAdapter):
             with self._session_locks.setdefault(key, threading.Lock()):
                 if only is not None and self._sessions.get(key) is not only:
                     continue
+                if only is None:
+                    self._reported.discard(key)
                 session = self._sessions.pop(key, None)
                 if session is not None:
                     session.close()
 
     def _pull_report(self, config: dict[str, Any]) -> dict[str, Any] | None:
-        return self._session(config).report()
+        """Reads the report, or raises when a connection that was accepted has never had one from the printer.
+
+        The broker accepts any serial, and only the printer's own reports show whether it is the right one.
+        """
+        report = self._session(config).report()
+        key = self.connection_key(config)
+        if report is not None:
+            self._reported.add(key)
+        elif key not in self._reported:
+            raise RuntimeError("Bambu printer accepted the connection but has sent nothing, so check the serial number")
+        return report
 
     def _product(self, config: dict[str, Any]) -> str:
         return self._session(config).product()
@@ -469,11 +568,11 @@ class BambuAdapter(IntegrationAdapter):
         """Sends a command on the printer's session, dropping the session if it fails.
 
         Raises:
-            RuntimeError: If connecting outlasted the deadline the caller
-                waits for, so a command reported as timed out is never sent
-                afterwards.
+            RuntimeError: If connecting left too little of the deadline the
+                caller waits for to hear the broker and the printer out, so a
+                command reported as timed out is never sent.
         """
-        give_up = time.monotonic() + _DEADLINE_S
+        give_up = time.monotonic() + _DEADLINE_S - 2 * _REPLY_TIMEOUT_S
         session = self._session(config)
         if time.monotonic() > give_up:
             raise RuntimeError("Bambu printer took too long to connect")

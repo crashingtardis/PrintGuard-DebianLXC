@@ -7,6 +7,30 @@ MediaMTX and QuickJS-ng are separate programs (mere aggregation - each runs as i
 or in its own sandbox and is not linked into PrintGuard). FFmpeg, ONNX Runtime, LiteRT and
 Wasmtime are shared libraries the hub loads, taken as they come in each project's Python wheel.
 
+The hub also loads native code from the Python packages in the first table, which lists every
+package in the lock file that ships a compiled library apart from the ones with a section of their
+own. The GPU images, the desktop apps and the dashboard carry further libraries after it, and the
+dashboard's typefaces come last.
+
+| Package | Licence | Native libraries it carries |
+|---|---|---|
+| [NumPy](https://github.com/numpy/numpy) | BSD-3-Clause, the text under PyAV below | OpenBLAS |
+| [Pillow](https://github.com/python-pillow/Pillow) | MIT-CMU | libjpeg, libtiff and FreeType among others |
+| [cryptography](https://github.com/pyca/cryptography) | Apache-2.0 OR BSD-3-Clause, the Apache-2.0 text under Wasmtime below | OpenSSL |
+| [uvloop](https://github.com/MagicStack/uvloop) | MIT, the text under MediaMTX below | libuv |
+| [pydantic-core](https://github.com/pydantic/pydantic-core) | MIT, the text under MediaMTX below | Its own Rust code |
+| [paho-mqtt](https://github.com/eclipse-paho/paho.mqtt.python) | [EPL-2.0](https://www.eclipse.org/legal/epl-2.0/) OR BSD-3-Clause | None, and its source is at the link |
+| [httptools](https://github.com/MagicStack/httptools) | MIT, Copyright (c) 2015 MagicStack Inc., the text under MediaMTX below | llhttp (MIT, Copyright © 2018 Fedor Indutny) and http-parser (MIT, Copyright Joyent, Inc. and other Node contributors) |
+| [websockets](https://github.com/python-websockets/websockets) | BSD-3-Clause, Copyright (c) Aymeric Augustin and contributors, the text under PyAV below | Its own C speedups |
+| [watchfiles](https://github.com/samuelcolvin/watchfiles) | MIT, Copyright (c) 2017 to present Samuel Colvin, the text under MediaMTX below | Rust, with the notify crate (CC0-1.0) and further crates under MIT OR Apache-2.0 |
+| [PyYAML](https://github.com/yaml/pyyaml) | MIT, Copyright (c) 2017-2021 Ingy döt Net and 2006-2016 Kirill Simonov, the text under MediaMTX below | libyaml (MIT, Copyright (c) 2017-2020 Ingy döt Net and 2006-2016 Kirill Simonov) |
+| [cffi](https://github.com/python-cffi/cffi) | MIT-0, which asks for no notice | libffi (MIT, Copyright (c) Anthony Green, Red Hat, Inc and others) |
+| [protobuf](https://github.com/protocolbuffers/protobuf) | BSD-3-Clause, Copyright 2008 Google Inc., the text under PyAV below | Its own C code |
+| [ml-dtypes](https://github.com/jax-ml/ml_dtypes) | Apache-2.0, the text under Wasmtime below | Its own C++ code and the Eigen headers ([MPL-2.0](https://www.mozilla.org/MPL/2.0/), whose source is at https://gitlab.com/libeigen/eigen) |
+| [rpds-py](https://github.com/crate-py/rpds) | MIT, Copyright (c) 2023 Julian Berman, the text under MediaMTX below | Rust, with crates under MIT OR Apache-2.0 |
+| [caio](https://github.com/mosquito/caio) | Apache-2.0, the text under Wasmtime below | Its own C code |
+
+
 ## MediaMTX
 
 - Project: https://github.com/bluenviron/mediamtx
@@ -150,6 +174,15 @@ SOFTWARE.
 
 - Project: https://github.com/google-ai-edge/LiteRT
 - Licence: Apache-2.0, reproduced under Wasmtime below
+
+## Detection model weights
+
+The Light and Standard detection models in `models/` are fine-tuned for print failures from
+ImageNet-1k weights that Ross Wightman trained and published with
+[timm](https://github.com/huggingface/pytorch-image-models), under Apache-2.0, whose text is under
+Wasmtime below: [`convnext_atto.d2_in1k`](https://huggingface.co/timm/convnext_atto.d2_in1k) for
+Standard and [`mobilenetv4_conv_small.e3600_r256_in1k`](https://huggingface.co/timm/mobilenetv4_conv_small.e3600_r256_in1k)
+for Light.
 
 ## Wasmtime
 
@@ -377,19 +410,286 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 ```
 
-## Saira, Saira Condensed and Chivo Mono
+## OpenVINO execution provider
 
-The dashboard's typefaces, shipped as the Latin and Latin Extended WOFF2 files from the
-[Fontsource](https://fontsource.org) 5.3.0 packages in `web/src/fonts/`, so the dashboard
-loads them from the hub.
+In the `amd64` images, from the `onnxruntime-ep-openvino` wheel, which also carries the OpenVINO,
+oneTBB and hwloc libraries the provider loads.
 
-- Projects: https://github.com/Omnibus-Type/Saira and https://github.com/Omnibus-Type/Chivo
+- Project: https://pypi.org/project/onnxruntime-ep-openvino/
+- Licence: MIT, as the wheel's metadata gives it and as reproduced under MediaMTX above. The wheel
+  carries no licence text for the libraries inside it
+
+## Intel GPU compute runtime
+
+In the `-intel` image only, installed from the four `.deb` packages Intel publishes with its
+releases, each pinned by SHA-256 in the image build, and not modified.
+
+| Package | Project | Version | Licence |
+|---|---|---|---|
+| `intel-opencl-icd` | [compute-runtime](https://github.com/intel/compute-runtime) | 26.27.39122.11 | MIT, Copyright (C) 2021 Intel Corporation |
+| `libigdgmm12` | [gmmlib](https://github.com/intel/gmmlib) | 22.10.0 | MIT, Copyright (c) 2017 Intel Corporation |
+| `intel-igc-core-2` and `intel-igc-opencl-2` | [intel-graphics-compiler](https://github.com/intel/intel-graphics-compiler) | 2.38.2 | MIT, Copyright (C) 2019-2021 Intel Corporation |
+
+The MIT text is reproduced under MediaMTX above. The graphics compiler embeds LLVM and Clang
+17.0.6 (Apache-2.0 WITH LLVM-exception, reproduced under Wasmtime above), SPIRV-Tools (Apache-2.0),
+SPIRV-Headers (Copyright (c) 2015-2018 The Khronos Group Inc.), SPIRV-LLVM-Translator, libclc and
+protobuf (BSD-3-Clause, Copyright 2008 Google Inc.). Intel keeps their licences in the compiler's
+[NOTICES.txt](https://github.com/intel/intel-graphics-compiler/blob/v2.38.2/NOTICES.txt).
+
+## NVIDIA CUDA runtime and TensorRT RTX provider
+
+In the `-nvidia` image only.
+
+The CUDA runtime, from the `nvidia-cuda-runtime-cu12` wheel:
+
+- Project: https://developer.nvidia.com/cuda-zone
+- Licence: proprietary, NVIDIA's End User License Agreement, which the wheel ships as
+  `License.txt`
+
+The TensorRT RTX provider, from the `onnxruntime-ep-nv-tensorrt-rtx-cu12` wheel, which also
+carries the TensorRT RTX libraries:
+
+- Project: https://github.com/NVIDIA/TensorRT-RTX-EP-ABI
+- Licence: Apache-2.0, as the wheel's metadata gives it and as reproduced under Wasmtime above.
+  The wheel carries no licence text for the TensorRT RTX libraries inside it
+
+## Windows ML and the Windows App SDK
+
+In the Windows app only.
+
+ONNX Runtime with Windows ML, from the `onnxruntime-windowsml` wheel, which also carries
+`DirectML.dll`:
+
+- Project: https://onnxruntime.ai
+- Licence: MIT, as under ONNX Runtime above
+
+The Windows App SDK projections, from the `wasdk-Microsoft.Windows.AI.MachineLearning` and
+`wasdk-Microsoft.Windows.ApplicationModel.DynamicDependency.Bootstrap` wheels, the second of
+which carries `Microsoft.WindowsAppRuntime.Bootstrap.dll`:
+
+- Project: https://github.com/pywinrt/pywinrt
+- Licence: MIT, as the wheels' metadata gives it. They carry no licence text for the DLL
+
+## WebView2 SDK
+
+The Windows app's window, from the `pywebview` wheel, which carries `Microsoft.Web.WebView2.Core.dll`,
+`Microsoft.Web.WebView2.WinForms.dll` and `WebView2Loader.dll` from the Microsoft.Web.WebView2
+1.0.3856.49 package. The Edge WebView2 runtime itself is not included, so the window uses the one
+installed on the PC.
+
+- Project: https://aka.ms/webview
+- Licence: BSD-style, as the package's `LICENSE.txt` gives it
+
+```
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * The name of Microsoft Corporation, or the names of its contributors
+may not be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+## CPython
+
+The Python interpreter, inside the desktop apps and the images.
+
+- Project: https://www.python.org
+- Licence: [Python Software Foundation License Version 2](https://docs.python.org/3/license.html)
+
+## Python libraries
+
+The packages `pyproject.toml` declares that carry no compiled library, inside the images and the
+desktop apps. Each one's licence file is in its `.dist-info` folder beside the code. The other
+declared packages are in the first table or have a section of their own.
+
+| Library | Licence | Copyright |
+|---|---|---|
+| [aiomqtt](https://github.com/empicano/aiomqtt) | BSD-3-Clause, the text under PyAV above | Copyright 2020 (c) SBT Instruments |
+| [cachetools](https://github.com/tkem/cachetools) | MIT | Copyright (c) 2014-2026 Thomas Kemmer |
+| [FastAPI](https://github.com/fastapi/fastapi) | MIT | Copyright (c) 2018 Sebastián Ramírez |
+| [FastMCP](https://github.com/PrefectHQ/fastmcp) | Apache-2.0, the text under Wasmtime above | |
+| [httpcore](https://github.com/encode/httpcore) | BSD-3-Clause, the text under PyAV above | Copyright © 2020, Encode OSS Ltd |
+| [HTTPX](https://github.com/encode/httpx) | BSD-3-Clause, the text under PyAV above | Copyright © 2019, Encode OSS Ltd |
+| [idna](https://github.com/kjd/idna) | BSD-3-Clause, the text under PyAV above | Copyright (c) 2013-2026, Kim Davies and contributors. |
+| [packaging](https://github.com/pypa/packaging) | Apache-2.0 OR BSD-2-Clause, the Apache-2.0 text under Wasmtime above | Copyright (c) Donald Stufft and individual contributors. |
+| [pycentauri](https://github.com/brandonrthomas/pycentauri) | Apache-2.0, the text under Wasmtime above | |
+| [Pydantic](https://github.com/pydantic/pydantic) | MIT | Copyright (c) 2017 to present Pydantic Services Inc. and individual contributors. |
+| [pyprusalink](https://github.com/home-assistant-libs/pyprusalink) | Apache-2.0, the text under Wasmtime above | |
+| [Starlette](https://github.com/Kludex/starlette) | BSD-3-Clause, the text under PyAV above | Copyright © 2018, Encode OSS Ltd |
+| [Uvicorn](https://github.com/Kludex/uvicorn) | BSD-3-Clause, the text under PyAV above | Copyright © 2017-present, Encode OSS Ltd |
+
+The MIT text is reproduced under MediaMTX above.
+
+## PyInstaller bootloader
+
+The launcher inside both desktop apps, with PyInstaller's loader modules and run-time hooks.
+
+- Project: https://github.com/pyinstaller/pyinstaller
+- Licence: [GPL-2.0-or-later](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html) with the bootloader exception below. The run-time hooks are Apache-2.0, the text under Wasmtime above.
+
+```
+Copyright (c) 2010-2023, PyInstaller Development Team
+Copyright (c) 2005-2009, Giovanni Bajo
+Based on previous work under copyright (c) 2002 McMillan Enterprises, Inc.
+
+PyInstaller is licensed under the terms of the GNU General Public License
+as published by the Free Software Foundation; either version 2 of the License,
+or (at your option) any later version.
+
+Bootloader Exception
+--------------------
+
+In addition to the permissions in the GNU General Public License, the
+authors give you unlimited permission to link or embed compiled bootloader
+and related files into combinations with other programs, and to distribute
+those combinations without any restriction coming from the use of those
+files. (The General Public License restrictions do apply in other respects;
+for example, they cover modification of the files, and distribution when
+not linked into a combined executable.)
+```
+
+## Desktop app libraries
+
+| Library | In | Licence | Copyright |
+|---|---|---|---|
+| [pystray](https://github.com/moses-palmer/pystray) | Both apps | [LGPL-3.0-or-later](https://www.gnu.org/licenses/lgpl-3.0.html), which adds to the [GPL-3.0](https://www.gnu.org/licenses/gpl-3.0.html) | Copyright (C) 2016-2022 Moses Palmér |
+| [pywebview](https://github.com/r0x0r/pywebview) | Both apps | BSD-3-Clause, the text under PyAV above | Copyright (c) 2014-2017, Roman Sirokov |
+| [desktop-notifier](https://github.com/samschott/desktop-notifier) | Both apps | MIT | Copyright (c) 2021, Sam Schott |
+| [platformdirs](https://github.com/tox-dev/platformdirs) | Both apps | MIT | Copyright (c) 2010-202x The platformdirs developers |
+| [Python.NET](https://github.com/pythonnet/pythonnet) | Windows app | MIT | Copyright (c) 2006-2021 the contributors of the Python.NET project |
+| [clr-loader](https://github.com/pythonnet/clr-loader) | Windows app | MIT | Copyright (c) 2019-2026 Benedikt Reinartz |
+| [pywin32](https://github.com/mhammond/pywin32) | Windows app | PSF, as the wheel's metadata gives it | |
+| [winrt-runtime and the winrt-Windows-\* projections](https://github.com/pywinrt/pywinrt) | Windows app | MIT | Copyright (c) Microsoft Corporation. All rights reserved. Copyright (c) 2021-2025 David Lechner |
+| [pyobjc](https://github.com/ronaldoussoren/pyobjc) core and the Cocoa, Quartz, Security, UniformTypeIdentifiers and WebKit frameworks | macOS app | MIT | Copyright 2002, 2003 - Bill Bumgarner, Ronald Oussoren, Steve Majewski, Lele Gaifax, et.al. Copyright 2003-2025 - Ronald Oussoren |
+| [rubicon-objc](https://github.com/beeware/rubicon-objc) | macOS app | BSD-3-Clause, the text under PyAV above | Copyright (c) 2014 Russell Keith-Magee. |
+| [bottle](https://github.com/bottlepy/bottle) | Both apps | MIT | Copyright (c) 2009-2025, Marcel Hellkamp. |
+| [proxy_tools](https://github.com/jtushman/proxy_tools) | Both apps | MIT, as the wheel's metadata gives it | |
+| [bidict](https://github.com/jab/bidict) | Both apps | [MPL-2.0](https://www.mozilla.org/MPL/2.0/), whose source is at the link | Copyright 2009-2026 Joshua Bronson. All rights reserved. |
+| [six](https://github.com/benjaminp/six) | Both apps | MIT | Copyright (c) 2010-2024 Benjamin Peterson |
+
+The MIT text is reproduced under MediaMTX above.
+
+## Dashboard JavaScript libraries
+
+Built into the dashboard the hub serves.
+
+| Library | Licence | Copyright |
+|---|---|---|
+| [React](https://github.com/facebook/react), with react-dom and scheduler | MIT | Copyright (c) Meta Platforms, Inc. and affiliates. |
+| [dnd kit](https://github.com/clauderic/dnd-kit) | MIT | Copyright (c) 2021, Claudéric Demers |
+| [zustand](https://github.com/pmndrs/zustand) | MIT | Copyright (c) 2019 Paul Henschel |
+| [hls.js](https://github.com/video-dev/hls.js) | Apache-2.0 | Copyright (c) 2017 Dailymotion (http://www.dailymotion.com) |
+| [DOMPurify](https://github.com/cure53/DOMPurify) | MPL-2.0 OR Apache-2.0 | |
+| [marked](https://github.com/markedjs/marked) | MIT | Copyright (c) 2018+, MarkedJS (https://github.com/markedjs/). Copyright (c) 2011-2018, Christopher Jeffrey (https://github.com/chjj/) |
+| [gcode-preview](https://github.com/remcoder/gcode-preview) | MIT | Copyright (c) 2017 Remco Veldkamp |
+| [three.js](https://github.com/mrdoob/three.js) | MIT | Copyright © 2010-2023 three.js authors |
+| [lil-gui](https://lil-gui.georgealways.com) | MIT | Copyright (c) 2019 George Michael Brower |
+| [fflate](https://github.com/101arrowz/fflate) | MIT | Copyright (c) 2026 Arjun Barrett |
+| [Lucide](https://github.com/lucide-icons/lucide) | ISC | Copyright (c) 2026 Lucide Icons and Contributors. Copyright (c) 2013-present Cole Bemis |
+| [react-image-crop](https://github.com/dominictobias/react-image-crop) | ISC | Copyright (c) 2015, Dominic Tobias (https://github.com/dominictobias) |
+| [Acorn](https://github.com/acornjs/acorn), with acorn-walk | MIT | Copyright (C) 2012-2022 by various contributors (see AUTHORS) |
+| [parse5](https://github.com/inikulin/parse5) | MIT | Copyright (c) 2013-2019 Ivan Nikulin (ifaaan@gmail.com, https://github.com/inikulin) |
+| [entities](https://github.com/fb55/entities) 8.0.0, used by parse5 | BSD-2-Clause | Copyright (c) Felix Böhm |
+| [tslib](https://github.com/microsoft/tslib), used by dnd kit | 0BSD | Copyright (c) Microsoft Corporation. |
+| [Tailwind CSS](https://github.com/tailwindlabs/tailwindcss) | MIT | Copyright (c) Tailwind Labs, Inc. |
+
+The MIT text is reproduced under MediaMTX above and the Apache-2.0 text under Wasmtime. The ISC,
+BSD-2-Clause and 0BSD texts follow.
+
+ISC, for Lucide and react-image-crop, with the copyright lines in the table above:
+
+```
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+BSD-2-Clause, for entities:
+
+```
+Copyright (c) Felix Böhm
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+THIS IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+0BSD, for tslib:
+
+```
+Copyright (c) Microsoft Corporation.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+```
+
+## Instrument Sans and IBM Plex Mono
+
+The dashboard's typefaces, bundled from the [Fontsource](https://fontsource.org) 5.3.0
+packages `@fontsource-variable/instrument-sans` and `@fontsource/ibm-plex-mono`, so the
+dashboard loads them from the hub.
+
+- Projects: https://github.com/Instrument/instrument-sans and https://github.com/IBM/plex
 - Licence: OFL-1.1
 
 ```
-Saira: Copyright 2020 The Saira Project Authors (https://github.com/Omnibus-Type/Saira)
-Saira Condensed: Copyright 2016 The Saira Project Authors (omnibus.type@gmail.com), with reserved font name "Saira".
-Chivo Mono: Copyright 2018 The Chivo Project Authors (https://github.com/Omnibus-Type/Chivo)
+Instrument Sans: Copyright 2022 The Instrument Sans Project Authors (https://github.com/Instrument/instrument-sans)
+IBM Plex Mono: Copyright 2017 IBM Corp. All rights reserved.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

@@ -18,37 +18,86 @@ MONITOR_DEFAULTS: dict[str, Any] = {
     "camera_id": "",
     "printer_id": "",
     "enabled": True,
+    "override": None,
     "threshold": 0.75,
     "consecutive": 3,
     "notify": False,
     "on_defect": "none",
     "cooldown_s": 60,
+    "pause_on_camera_loss": False,
 }
 
-STANDBY_STATUSES = ("idle", "paused", "error")
+ENDED_STATUSES = ("idle", "error")
+STANDBY_STATUSES = (*ENDED_STATUSES, "paused", "preparing")
+ON_DEFECT = ("none", "pause", "cancel")
+ALERT_RULE = ("threshold", "consecutive", "cooldown_s", "on_defect")
+"""The fields of a monitor that decide when it alerts and what it does then."""
 
-# A score only approaches 1, and of the failure frames the model was trained
-# on one in seven passes 0.95 and one in seventy 0.99, so a threshold above
-# this would switch a monitor off without saying so.
+# A score only approaches 1, and on failing frames from hubs it was never
+# trained on, Light passes 0.95 on one in twelve and never reaches 0.99, so a
+# threshold above this would switch a monitor off without saying so.
 THRESHOLD_MAX = 0.95
 
 _CLAMPS = {"threshold": (0.05, THRESHOLD_MAX), "consecutive": (1, 30), "cooldown_s": (0, 600)}
 
 
+def monitor_on(monitor: dict[str, Any]) -> bool:
+    """Whether a monitor's detection is switched on, by hand or by Auto-detect.
+
+    ``enabled`` is Auto-detect, the lasting choice, and ``override`` a start or
+    stop by hand that holds until ``settle_override`` hands back to it.
+
+    Args:
+        monitor: The stored monitor.
+    """
+    return monitor["enabled"] if monitor["override"] is None else monitor["override"]
+
+
 def monitor_watching(monitor: dict[str, Any], printers: "PrinterRegistry") -> bool:
     """Whether monitoring should run for a monitor right now.
 
-    A monitor is watched unless its linked printer last positively reported a
-    non-printing state. An unreachable printer or a state the adapter cannot
-    read keeps that last answer, so contact lost mid-print keeps watching
-    while a printer switched off after a print stays in standby. With no
-    printer linked or nothing read yet the monitor is watched - failing
-    towards watching is the safe direction.
+    A monitor is watched unless it is switched off or its linked printer last
+    positively reported a non-printing state, preparing a print included. An unreachable printer or a state
+    the adapter cannot read keeps that last answer, so contact lost mid-print
+    keeps watching while a printer switched off after a print stays in standby.
+    With no printer linked or nothing read yet the monitor is watched - failing
+    towards watching is the safe direction. One started by hand is watched
+    before its printer prints, preparing included, though never while the
+    print is paused.
     """
-    if not monitor.get("enabled"):
+    if not monitor_on(monitor):
         return False
-    printer = printers.get(monitor.get("printer_id") or "")
-    return printer is None or printer.reported_status not in STANDBY_STATUSES
+    printer = printers.get(monitor["printer_id"])
+    return printer is None or printer.reported_status not in (("paused",) if monitor["override"] else STANDBY_STATUSES)
+
+
+def settle_override(monitor: dict[str, Any], printers: "PrinterRegistry") -> bool:
+    """Hands a monitor started or stopped by hand back to Auto-detect once the two agree.
+
+    Auto-detect wants a print watched from the moment it starts until it ends,
+    pause and all. A start by hand before the print holds until the part starts
+    printing, or for as long as Auto-detect is off, and a stop by hand holds until the print
+    ends. Only a monitor with a printer keeps an override, so one without
+    folds it into ``enabled``. Whether the monitor is watched never changes.
+
+    Args:
+        monitor: The stored monitor, changed in place.
+        printers: The registered printers, read for the one it is linked to.
+
+    Returns:
+        Whether the monitor changed.
+    """
+    override = monitor["override"]
+    if override is None:
+        return False
+    printer = printers.get(monitor["printer_id"])
+    waiting = (*ENDED_STATUSES, "preparing") if override else ENDED_STATUSES
+    if printer is None:
+        monitor["enabled"] = override
+    elif override != (monitor["enabled"] and printer.reported_status not in waiting):
+        return False
+    monitor["override"] = None
+    return True
 
 
 def sanitise_monitor(monitor_id: str, patch: dict[str, Any], base: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -63,20 +112,45 @@ def sanitise_monitor(monitor_id: str, patch: dict[str, Any], base: dict[str, Any
         A complete, validated monitor record.
 
     Raises:
-        ValueError: If the threshold, streak or cooldown is not a finite number.
+        ValueError: If the patch names a setting a monitor does not have, the
+            threshold, streak or cooldown is not a finite number, or another
+            value is not of the kind its setting takes.
     """
+    unknown = sorted(set(patch) - set(MONITOR_DEFAULTS))
+    if unknown:
+        raise ValueError(f"a monitor has no {unknown[0]} setting")
     record = {**(base or MONITOR_DEFAULTS), **patch, "id": monitor_id}
-    record["name"] = str(record["name"]).strip() or "Monitor"
-    record["camera_id"] = str(record["camera_id"] or "")
-    record["printer_id"] = str(record["printer_id"] or "")
+    for key in ("name", "camera_id", "printer_id"):
+        if not isinstance(record[key], str):
+            raise ValueError(f"a monitor's {key} is text")
+    for key in ("enabled", "notify", "pause_on_camera_loss"):
+        if not isinstance(record[key], bool):
+            raise ValueError(f"a monitor's {key} is true or false")
+    if record["override"] is not None and not isinstance(record["override"], bool):
+        raise ValueError("a monitor's override is true, false or null")
+    if record["on_defect"] not in ON_DEFECT:
+        raise ValueError(f"on_defect is one of {', '.join(ON_DEFECT)}")
+    record["name"] = record["name"].strip() or "Monitor"
     record["threshold"] = clamp("threshold", record["threshold"], *_CLAMPS["threshold"])
     record["consecutive"] = int(clamp("consecutive", record["consecutive"], *_CLAMPS["consecutive"]))
     record["cooldown_s"] = int(clamp("cooldown_s", record["cooldown_s"], *_CLAMPS["cooldown_s"]))
-    record["enabled"] = bool(record["enabled"])
-    record["notify"] = bool(record["notify"])
-    if record["on_defect"] not in ("none", "pause", "cancel"):
-        record["on_defect"] = "none"
     return record
+
+
+def stored_monitor(record: dict[str, Any]) -> dict[str, Any]:
+    """Reads a monitor back from the state store, leaving out a setting a later version retired.
+
+    A monitor with no printer, which an earlier version stored as null, has an
+    empty printer id.
+
+    Raises:
+        KeyError: If the record has no id.
+        ValueError: If a value is not of the kind its setting takes.
+    """
+    patch = {key: record[key] for key in MONITOR_DEFAULTS if key in record}
+    if "printer_id" in patch and patch["printer_id"] is None:
+        patch["printer_id"] = ""
+    return sanitise_monitor(record["id"], patch)
 
 
 def persisted_monitor(record: dict[str, Any]) -> dict[str, Any]:

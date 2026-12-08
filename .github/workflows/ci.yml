@@ -2,53 +2,121 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && !github.event.changes.base && format('-edit-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  tests:
-    name: tests
+  pytest:
+    name: pytest (${{ matrix.python }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.32"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26.10.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci --prefix web
-      - run: uv sync --frozen
-      - run: uv run pytest
-      - run: npm run typecheck --prefix web
-      - id: playwright
-        run: echo "version=$(node -p 'require("./web/node_modules/@playwright/test/package.json").version')" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - run: uv run --locked --managed-python --python ${{ matrix.python }} pytest
+
+  typecheck:
+    name: typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
-      - name: Install chromium and webkit, or only their system libraries when the browsers came from the cache
-        working-directory: web
-        run: npx playwright install --with-deps chromium webkit
-      - run: npm run test:sandbox --prefix web
+          node-version: 26.10.0
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            feedback-worker/package-lock.json
+      - run: npm ci --prefix web
+      - run: npm run typecheck --prefix web
       - run: npm ci --prefix feedback-worker
       - run: npm run typecheck --prefix feedback-worker
       - run: npm test --prefix feedback-worker
 
+  playwright-version:
+    name: playwright version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.lockfile.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: web/package-lock.json
+          sparse-checkout-cone-mode: false
+      - id: lockfile
+        run: echo "version=$(jq -r '.packages["node_modules/@playwright/test"].version' web/package-lock.json)" >> "$GITHUB_OUTPUT"
+
+  playwright:
+    name: playwright (${{ matrix.browser }} ${{ matrix.shard }})
+    needs: playwright-version
+    runs-on: ubuntu-24.04
+    container: mcr.microsoft.com/playwright:v${{ needs.playwright-version.outputs.version }}-noble
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [sandbox, sandbox-webkit]
+        shard: [1/4, 2/4, 3/4, 4/4]
+        include:
+          - project: sandbox
+            browser: chromium
+          - project: sandbox-webkit
+            browser: webkit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26.10.0
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - working-directory: web
+        run: npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}
+
+  tests:
+    name: tests
+    needs: [pytest, typecheck, playwright]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every test job must have passed, under a name branch protection can require
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: for result in $RESULTS; do [ "$result" = success ]; done
+
   audit:
     name: audit
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.11.32"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26.10.0
       - run: uv audit --locked --preview-features audit
       - run: npm audit --prefix web
       - run: npm audit --prefix feedback-worker
@@ -56,6 +124,7 @@ jobs:
   image:
     name: image (${{ matrix.name }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       matrix:
         include:
@@ -86,11 +155,18 @@ jobs:
             gpu_runtime_debs_sha256: ""
             gpu_visible_devices: all
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.name == 'standard' && github.base_ref == 'main'
+        with:
+          image: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: ${{ matrix.name == 'standard' && github.base_ref == 'main' && 'linux/amd64,linux/arm64' || '' }}
           push: false
           build-args: |
             VARIANT=${{ matrix.suffix }}
@@ -106,6 +182,7 @@ jobs:
     needs: image
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Every image variant must have built, under a name branch protection can require
         env:
@@ -114,7 +191,7 @@ jobs:
 
   launch:
     name: launch (${{ matrix.name }})
-    if: github.base_ref == 'main'
+    if: github.base_ref == 'main' && (github.event.action != 'edited' || github.event.changes.base)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -126,24 +203,28 @@ jobs:
             project: launch
             camera_host: host.docker.internal
           - name: macOS
-            os: macos-14
+            os: macos-26
             project: launch-webkit
+            # Current WebKit hangs playing the live view on GitHub's macOS VMs, so this takes the build Playwright keeps for macOS 14.
+            webkit_platform: mac14-arm64
           - name: Windows
-            os: windows-latest
+            os: windows-2025
             project: launch
             app_window: http://127.0.0.1:9222
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 26.10.0
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: matrix.name == 'container'
+        with:
+          driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
       - name: Build the standard image
         if: matrix.name == 'container'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
@@ -152,11 +233,15 @@ jobs:
       - name: Start it from the compose file and wait until it reports healthy
         if: matrix.name == 'container'
         run: docker compose up --no-build --wait --wait-timeout 300
-      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: matrix.name != 'container'
         with:
           version: "0.11.32"
-      - uses: apple-actions/import-codesign-certs@5142e029c445c10ffc7149d172e540235a065466 # v7.0.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: matrix.name != 'container'
+        with:
+          dotnet-version: 9.0.321
+      - uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
         if: matrix.name == 'macOS'
         with:
           p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
@@ -166,10 +251,35 @@ jobs:
         shell: bash
         env:
           APPLE_SIGNING_IDENTITY: Developer ID Application
+        run: bash packaging/build.sh app
+      - uses: ./.github/actions/signpath
+        if: matrix.name == 'Windows'
+        with:
+          directory: dist/PrintGuard
+          file: PrintGuard.exe
+          signing-policy: test-signing
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      - name: Package it
+        if: matrix.name != 'container'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: Developer ID Application
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash packaging/build.sh pack
+      - uses: ./.github/actions/signpath
+        if: matrix.name == 'Windows'
+        with:
+          directory: dist
+          file: PrintGuard-windows-x64-Setup.exe
+          signing-policy: test-signing
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      - name: Notarise the disk image, the only step handed the notarisation key
+        if: matrix.name == 'macOS'
+        env:
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: bash packaging/build.sh
+        run: bash packaging/notarise.sh dist/PrintGuard-macos-arm64.dmg
       - name: Install the app from the disk image and open it
         if: matrix.name == 'macOS'
         run: |
@@ -177,15 +287,15 @@ jobs:
           cp -R "$RUNNER_TEMP/dmg/PrintGuard.app" /Applications/
           hdiutil detach "$RUNNER_TEMP/dmg"
           open --env LOG_FILE="$RUNNER_TEMP/printguard.log" /Applications/PrintGuard.app
-      - name: Unzip the app as Explorer would a download and open it with its window open to Playwright
+      - name: Unzip the portable app as Explorer would a download and open it with its window open to Playwright
         if: matrix.name == 'Windows'
         shell: pwsh
         env:
           LOG_FILE: ${{ runner.temp }}\printguard.log
           PRINTGUARD_DEBUG_PORT: "9222"
         run: |
-          Expand-Archive dist\PrintGuard-windows-x64.zip -DestinationPath $env:RUNNER_TEMP
-          Get-ChildItem "$env:RUNNER_TEMP\PrintGuard" -Recurse -File -Exclude PrintGuard.exe | ForEach-Object {
+          Expand-Archive dist\PrintGuard-windows-x64.zip -DestinationPath "$env:RUNNER_TEMP\PrintGuard"
+          Get-ChildItem "$env:RUNNER_TEMP\PrintGuard" -Recurse -File -Exclude *.exe | ForEach-Object {
             Set-Content -LiteralPath $_.FullName -Stream Zone.Identifier -Value "[ZoneTransfer]`nZoneId=3"
           }
           Start-Process "$env:RUNNER_TEMP\PrintGuard\PrintGuard.exe" -WorkingDirectory "$env:RUNNER_TEMP\PrintGuard"
@@ -196,6 +306,8 @@ jobs:
       - name: Install WebKit
         if: matrix.name == 'macOS'
         working-directory: web
+        env:
+          PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: ${{ matrix.webkit_platform }}
         run: npx playwright install webkit
       - name: Register cameras and monitors, and catch a failing print
         working-directory: web
@@ -204,10 +316,149 @@ jobs:
           PRINTGUARD_CAMERA_HOST: ${{ matrix.camera_host }}
           PRINTGUARD_CDP: ${{ matrix.app_window }}
           PRINTGUARD_LOG: ${{ matrix.name != 'container' && format('{0}/printguard.log', runner.temp) || '' }}
+          PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: ${{ matrix.webkit_platform }}
         run: npx playwright test --project=${{ matrix.project }}
+      - name: Pack this build again as the next version, into a local feed the installed app updates from
+        if: matrix.name != 'container'
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: Developer ID Application
+        run: bash packaging/build.sh feed
+      - name: Find the release users update from
+        id: previous
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "version=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName | ltrimstr("v")')" >> "$GITHUB_OUTPUT"
+      - name: Run the last release on an empty data folder, in place of the launch hub
+        if: matrix.name == 'container'
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.version }}
+        run: |
+          docker compose stop
+          docker run -d --name previous -p 8000:8000 -v "$RUNNER_TEMP/upgrade-data:/data" \
+            --add-host host.docker.internal:host-gateway "ghcr.io/oliverbravery/printguard:$PREVIOUS"
+      - name: Quit the app and clear it and its data, as on a machine that never had this build
+        if: matrix.name == 'macOS'
+        run: |
+          pkill -TERM -x PrintGuard
+          while pgrep -x PrintGuard > /dev/null; do sleep 1; done
+          mv /Applications/PrintGuard.app "$RUNNER_TEMP/PrintGuard.app"
+          rm -rf "$HOME/Library/Application Support/PrintGuard"
+      - name: Install the last release from its disk image and open it
+        if: matrix.name == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.previous.outputs.version }}
+        run: |
+          gh release download "v$PREVIOUS" --repo "$GITHUB_REPOSITORY" --pattern PrintGuard-macos-arm64.dmg --dir "$RUNNER_TEMP/previous"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/previous-dmg" "$RUNNER_TEMP/previous/PrintGuard-macos-arm64.dmg"
+          cp -R "$RUNNER_TEMP/previous-dmg/PrintGuard.app" /Applications/
+          hdiutil detach "$RUNNER_TEMP/previous-dmg"
+          open --env LOG_FILE="$RUNNER_TEMP/previous.log" /Applications/PrintGuard.app
+      - name: Quit the app and clear its data, as on a machine that never had this build
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Get-Process PrintGuard, mediamtx, msedgewebview2 -ErrorAction SilentlyContinue
+          $app | Stop-Process -Force -ErrorAction SilentlyContinue
+          $app.WaitForExit()
+          Remove-Item "$env:LOCALAPPDATA\PrintGuard" -Recurse -Force
+      - name: Unzip the last release where a download lands and open it
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ steps.previous.outputs.version }}
+          LOG_FILE: ${{ runner.temp }}\previous.log
+        run: |
+          gh release download "v$env:PREVIOUS" --repo $env:GITHUB_REPOSITORY --pattern PrintGuard-windows-x64.zip --dir "$env:RUNNER_TEMP\previous"
+          $folder = "$env:USERPROFILE\Downloads\PrintGuard-$env:PREVIOUS"
+          Expand-Archive "$env:RUNNER_TEMP\previous\PrintGuard-windows-x64.zip" -DestinationPath $folder
+          $app = Get-ChildItem $folder -Recurse -Filter PrintGuard.exe | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          Start-Process $app.FullName -WorkingDirectory $app.DirectoryName
+      - name: Seed the last release with a user's data
+        working-directory: web
+        env: &upgrade
+          PRINTGUARD_URL: http://localhost:8000
+          PRINTGUARD_CAMERA_HOST: ${{ matrix.camera_host }}
+          PRINTGUARD_SEEDED: ${{ runner.temp }}/seeded.json
+        run: npx playwright test --project=upgrade --grep seeds
+      - name: Swap in this build's image over the same data folder
+        if: matrix.name == 'container'
+        run: |
+          docker stop previous
+          docker run -d --name current -p 8000:8000 -v "$RUNNER_TEMP/upgrade-data:/data" \
+            --add-host host.docker.internal:host-gateway ghcr.io/oliverbravery/printguard:latest
+      - name: Quit the last release and drag this build over it, then open it pointed at the local feed
+        if: matrix.name == 'macOS'
+        run: |
+          pkill -TERM -x PrintGuard
+          while pgrep -x PrintGuard > /dev/null; do sleep 1; done
+          rm -rf /Applications/PrintGuard.app
+          mv "$RUNNER_TEMP/PrintGuard.app" /Applications/
+          open --env LOG_FILE="$RUNNER_TEMP/upgraded.log" --env PRINTGUARD_UPDATE_FEED="$GITHUB_WORKSPACE/build/update-feed" /Applications/PrintGuard.app
+      - name: Quit the last release and install this build with Setup.exe, then open it pointed at the local feed
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        env:
+          LOG_FILE: ${{ runner.temp }}\upgraded.log
+          PRINTGUARD_UPDATE_FEED: ${{ github.workspace }}\build\update-feed
+        run: |
+          $app = Get-Process PrintGuard, mediamtx, msedgewebview2 -ErrorAction SilentlyContinue
+          $app | Stop-Process -Force -ErrorAction SilentlyContinue
+          $app.WaitForExit()
+          $setup = Start-Process dist\PrintGuard-windows-x64-Setup.exe -ArgumentList --silent, --log, "$env:RUNNER_TEMP\setup.log" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup.exe exited with $($setup.ExitCode)" }
+          Start-Process "$env:LOCALAPPDATA\PrintGuardDesktop\PrintGuard.exe"
+      - name: Every seeded record must have survived the update
+        working-directory: web
+        env: *upgrade
+        run: npx playwright test --project=upgrade --grep keeps
+      - name: Run Setup.exe again over the running app, as a reinstall or repair does
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        env:
+          LOG_FILE: ${{ runner.temp }}\reinstalled.log
+          PRINTGUARD_UPDATE_FEED: ${{ github.workspace }}\build\update-feed
+        run: |
+          $setup = Start-Process dist\PrintGuard-windows-x64-Setup.exe -ArgumentList --silent, --log, "$env:RUNNER_TEMP\reinstall-setup.log" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Setup.exe exited with $($setup.ExitCode)" }
+          Start-Process "$env:LOCALAPPDATA\PrintGuardDesktop\PrintGuard.exe"
+      - name: Every seeded record must have survived the reinstall
+        if: matrix.name == 'Windows'
+        working-directory: web
+        env: *upgrade
+        run: npx playwright test --project=upgrade --grep keeps
+      - name: Update the installed app from the local feed and wait for it to open again
+        if: matrix.name != 'container'
+        working-directory: web
+        env: *upgrade
+        run: npx playwright test --project=upgrade --grep installs
+      - name: Velopack must have swapped in the version the feed holds
+        if: matrix.name == 'macOS'
+        run: |
+          next=$(jq -r '.Assets[0].Version' build/update-feed/releases.osx.json)
+          grep -q "<version>${next}</version>" /Applications/PrintGuard.app/Contents/*/sq.version
+      - name: Velopack must have swapped in the version the feed holds
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: |
+          $next = (Get-Content build\update-feed\releases.win.json | ConvertFrom-Json).Assets[0].Version
+          if (-not (Select-String -Quiet "<version>$next</version>" "$env:LOCALAPPDATA\PrintGuardDesktop\current\sq.version")) { throw "the app is not on $next" }
+      - name: Every seeded record must have survived the automatic update
+        if: matrix.name != 'container'
+        working-directory: web
+        env: *upgrade
+        run: npx playwright test --project=upgrade --grep keeps
       - name: Keep the container log
         if: always() && matrix.name == 'container'
         run: docker compose logs --no-color > "$RUNNER_TEMP/printguard.log"
+      - name: Keep the upgrade containers' logs
+        if: always() && matrix.name == 'container'
+        run: |
+          docker logs previous > "$RUNNER_TEMP/previous.log" 2>&1 || true
+          docker logs current > "$RUNNER_TEMP/upgraded.log" 2>&1 || true
       - name: Screenshot the desktop
         if: always() && matrix.name == 'macOS'
         run: screencapture -x "$RUNNER_TEMP/desktop.png"
@@ -220,32 +471,53 @@ jobs:
           $image = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
           [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($screen.Location, [System.Drawing.Point]::Empty, $screen.Size)
           $image.Save("$env:RUNNER_TEMP\desktop.png")
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: launch-${{ matrix.name }}
           if-no-files-found: ignore
           path: |
             web/test-results
-            ${{ runner.temp }}/printguard.log
+            ${{ runner.temp }}/*.log
+            ${{ runner.temp }}/seeded.json
             ${{ runner.temp }}/desktop.png
 
   launch-gate:
     name: launch
     needs: launch
-    if: always() && github.base_ref == 'main'
+    if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      checks: read
+      contents: read
     steps:
-      - name: The container and both desktop apps must start and catch a failing print, under a name branch protection can require
+      - name: Into main, the container and both desktop apps must have started and caught a failing print, a skipped launch fails, and a title or body edit takes the result already on this commit, under a name branch protection can require
         env:
+          BASE_REF: ${{ github.base_ref }}
           RESULT: ${{ needs.launch.result }}
-        run: '[ "$RESULT" = "success" ]'
+          EDITED_ONLY: ${{ github.event.action == 'edited' && !github.event.changes.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$BASE_REF" != main ] && exit 0
+          [ "$RESULT" = success ] && exit 0
+          [ "$RESULT" = skipped ] && [ "$EDITED_ONLY" = true ] || exit 1
+          while :; do
+            latest=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs?per_page=100" \
+              --jq '.check_runs[] | select((.name | startswith("launch (")) and .conclusion != "skipped") | {name, status, conclusion, started_at}' \
+              | jq -s 'group_by(.name) | map(sort_by(.started_at) | last)')
+            jq -e 'length == 3 and all(.status == "completed")' <<< "$latest" > /dev/null && break
+            sleep 60
+          done
+          jq -e 'all(.conclusion == "success")' <<< "$latest" > /dev/null
 
   version:
     name: version
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: The version must be bumped past the last release and documented in the changelog
@@ -270,3 +542,17 @@ jobs:
             fi
           fi
           echo "v${version} is unreleased and documented"
+      - name: The image and the desktop apps must bundle the same MediaMTX, and the image must build with the uv the workflows pin
+        run: |
+          image_mediamtx=$(sed -n 's|^FROM bluenviron/mediamtx:\([0-9.]*\)@.*|\1|p' Dockerfile)
+          desktop_mediamtx=$(sed -n 's|^MEDIAMTX_VERSION=||p' packaging/build.sh)
+          if [ -z "${image_mediamtx}" ] || [ "${image_mediamtx}" != "${desktop_mediamtx}" ]; then
+            echo "::error file=packaging/build.sh::the Dockerfile bundles MediaMTX '${image_mediamtx}' and packaging/build.sh '${desktop_mediamtx}', move MEDIAMTX_VERSION and its checksums to match"
+            exit 1
+          fi
+          image_uv=$(sed -n 's|.*ghcr.io/astral-sh/uv:\([0-9.]*\)@.*|\1|p' Dockerfile)
+          workflow_uv=$(grep -rhoE 'version: "[0-9.]+"' .github/workflows | sort -u)
+          if [ -z "${image_uv}" ] || [ "${workflow_uv}" != "version: \"${image_uv}\"" ]; then
+            echo "::error file=Dockerfile::the Dockerfile builds with uv '${image_uv}' and the workflows pin '${workflow_uv}', move setup-uv's version in every workflow to match"
+            exit 1
+          fi

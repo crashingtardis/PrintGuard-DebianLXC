@@ -11,6 +11,7 @@ lifecycle differ from the container entry point in :mod:`printguard.server.app`.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import io
 import logging
@@ -27,13 +28,11 @@ import webbrowser
 from importlib import metadata
 from pathlib import Path
 from string import Template
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 import platformdirs
-import pystray
 import uvicorn
-import webview
 from PIL import Image
 
 from ..engine import logs
@@ -47,7 +46,9 @@ READY_TIMEOUT_S = 30.0
 STOP_TIMEOUT_S = 10.0
 FAILURE_LOG_LINES = 30
 WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+TRANSIENT_LOCATIONS = ("/Volumes/", "/AppTranslocation/")
 WEBVIEW2_DOWNLOAD = "https://developer.microsoft.com/microsoft-edge/webview2/"
+RELEASES_REPO = "https://github.com/oliverbravery/PrintGuard"
 
 FAILURE_PAGE = Template("""<!doctype html>
 <meta charset="utf-8">
@@ -102,7 +103,7 @@ def _configure_environment() -> None:
     os.environ.setdefault("DATA_DIR", str(data_dir))
     os.environ.setdefault("LOG_FILE", str(data_dir / "printguard.log"))
     os.environ.setdefault(
-        "UPDATE_ASSET", "PrintGuard-macos-arm64.dmg" if sys.platform == "darwin" else "PrintGuard-windows-x64.zip"
+        "UPDATE_ASSET", "PrintGuard-macos-arm64.dmg" if sys.platform == "darwin" else "PrintGuard-windows-x64-Setup.exe"
     )
     if not getattr(sys, "frozen", False):
         return
@@ -189,15 +190,18 @@ def _run_webview(
     environment switch for this, since pywebview sets the browser arguments itself.
 
     Windows without the WebView2 runtime would draw the window with Internet Explorer's
-    engine, which cannot run the dashboard, so the dashboard opens in the browser there.
+    engine, which cannot run the dashboard, so the dashboard opens in the browser there,
+    once it answers when the hub is still starting.
     """
     root = logging.getLogger()
     root.addHandler(logging.handlers.QueueHandler(log_records))
     root.setLevel(logging.INFO)
     try:
+        import webview
+
         if sys.platform == "darwin":
             _enable_wkwebview_media()
-        if sys.platform == "win32" and "url" in contents:
+        if sys.platform == "win32" and ("url" in contents or awaiting):
             from webview.platforms import winforms
 
             if not winforms.is_chromium:
@@ -206,7 +210,9 @@ def _run_webview(
                     "install it from %s for the app window",
                     WEBVIEW2_DOWNLOAD,
                 )
-                webbrowser.open(contents["url"])
+                if awaiting:
+                    _wait_until_answering(awaiting, threading.Event())
+                webbrowser.open(contents.get("url") or _webview_url(awaiting))
                 return
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         webview.settings["ALLOW_DOWNLOADS"] = True
@@ -227,17 +233,35 @@ def _starting_page() -> str:
     return STARTING_PAGE.substitute(log=html.escape(os.environ["LOG_FILE"]))
 
 
-def _open_when_serving(window: webview.Window, port: int) -> None:
+def _wait_until_answering(port: int, abandoned: threading.Event, timeout: float | None = None) -> bool:
+    """Waits for a PrintGuard hub to answer on a port.
+
+    Whatever else answers on the port is not waited for, since a window opened on it would
+    show that program.
+
+    Args:
+        port: The port the hub serves on.
+        abandoned: Set to stop waiting.
+        timeout: Seconds to wait, or None to wait until it answers.
+
+    Returns:
+        True once the hub answers, False if the wait was abandoned or ran out first.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while not abandoned.wait(1.0):
+        if _hub_running(port):
+            return True
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+    return False
+
+
+def _open_when_serving(window: Any, port: int) -> None:
     """Swaps the starting page for the dashboard once the hub answers, giving up when the window closes."""
     closed = threading.Event()
     window.events.closed += closed.set
-    while not closed.wait(1.0):
-        try:
-            httpx.get(f"http://localhost:{port}/api/health", trust_env=False)
-        except httpx.HTTPError:
-            continue
+    if _wait_until_answering(port, closed):
         window.load_url(_webview_url(port))
-        return
 
 
 def _failure_page() -> str:
@@ -298,22 +322,45 @@ def _listening_socket(port: int) -> socket.socket:
     return listener
 
 
-class _Server:
-    """Runs the hub's uvicorn server on a background daemon thread."""
+def _health(port: int) -> Any:
+    """What localhost answers on a port's health route, or None if nothing sensible does."""
+    try:
+        return httpx.get(f"http://localhost:{port}/api/health", trust_env=False).json()
+    except (httpx.HTTPError, ValueError):
+        return None
 
-    def __init__(self, port: int) -> None:
-        from .app import create_app
+
+def _hub_running(port: int) -> bool:
+    """Whether a PrintGuard hub, of any version, already serves a port."""
+    health = _health(port)
+    return isinstance(health, dict) and health.get("ok") is True and "version" in health
+
+
+class _Server:
+    """Runs the hub's uvicorn server on a background daemon thread.
+
+    Attributes:
+        port_held: True once another program was found holding the port the server needs.
+    """
+
+    def __init__(self, port: int, updater: _Updater | None) -> None:
+        from .app import SHUTDOWN_GRACE_S, WEBSOCKET_MAX_BYTES, create_app
 
         self._port = port
-        self._server = uvicorn.Server(uvicorn.Config(create_app(), log_config=None, access_log=False))
-        self._server.install_signal_handlers = lambda: None
+        self._server = uvicorn.Server(
+            uvicorn.Config(
+                create_app(updater), log_config=None, access_log=False, ws_max_size=WEBSOCKET_MAX_BYTES, timeout_graceful_shutdown=SHUTDOWN_GRACE_S
+            )
+        )
         self._thread = threading.Thread(target=self._serve, daemon=True)
+        self.port_held = False
 
     def _serve(self) -> None:
         try:
             listener = _listening_socket(self._port)
         except OSError:
             logger.error("another program holds port %d, so the hub server cannot listen on it", self._port)
+            self.port_held = True
             return
         self._server.run(sockets=[listener])
 
@@ -323,11 +370,7 @@ class _Server:
         A program listening on the port over IPv6 does not stop the hub binding it over
         IPv4, and localhost resolves to IPv6 first, so the window would show that program.
         """
-        try:
-            health = httpx.get(f"http://localhost:{self._port}/api/health", trust_env=False).json()
-        except (httpx.HTTPError, ValueError):
-            return False
-        return health == {"ok": True, "version": metadata.version("printguard")}
+        return _health(self._port) == {"ok": True, "version": metadata.version("printguard")}
 
     def start(self) -> bool | None:
         """Starts serving and waits for startup to complete.
@@ -365,11 +408,89 @@ class _Server:
         self._thread.join(timeout=STOP_TIMEOUT_S)
 
 
+class _Updater:
+    """Installs the app's GitHub releases over it with Velopack.
+
+    Velopack swaps the new release in once this process has exited, then opens
+    it again, so installing ends the app the same clean way a termination
+    signal does.
+    """
+
+    def __init__(self, manager: Any, quit_app: Callable[[], None]) -> None:
+        self._manager = manager
+        self._quit_app = quit_app
+        self._downloaded: Any = None
+
+    async def download(self) -> str | None:
+        """Downloads the newest release, as only the files that changed when Velopack can.
+
+        Returns:
+            The version downloaded, or None when no newer release is published.
+        """
+        update = await asyncio.to_thread(self._manager.check_for_updates)
+        if update is None:
+            return None
+        await asyncio.to_thread(self._manager.download_updates, update)
+        self._downloaded = update
+        return update.TargetFullRelease.Version
+
+    async def install(self) -> None:
+        """Hands the downloaded release to Velopack and quits for it to be installed.
+
+        The quit runs on its own thread, since stopping the server waits for the
+        event loop this is called from.
+        """
+        self._manager.wait_exit_then_apply_updates(self._downloaded, silent=True, restart=True)
+        threading.Thread(target=self._quit_app, daemon=True).start()
+
+
+def _updater(quit_app: Callable[[], None]) -> _Updater | None:
+    """Builds the updater for a copy that can install its own updates.
+
+    A copy run from source or a disk image has nowhere to put them, and
+    Velopack refuses a PyInstaller build that vpk never packed as not
+    installed, so those run without one. ``PRINTGUARD_UPDATE_FEED`` points it
+    at a folder holding a Velopack feed instead of GitHub releases, which is
+    how CI updates a release it packed itself.
+
+    Args:
+        quit_app: Ends the app once an update is handed to Velopack.
+
+    Returns:
+        The updater, or None for a copy that cannot install updates.
+    """
+    if not _installed():
+        return None
+    import velopack
+
+    try:
+        manager = velopack.UpdateManager(os.environ.get("PRINTGUARD_UPDATE_FEED") or RELEASES_REPO)
+    except RuntimeError as exc:
+        logger.info("this copy does not install its own updates: %s", exc)
+        return None
+    return _Updater(manager, quit_app)
+
+
+def _installed() -> bool:
+    """Whether this is the packaged app run from where it stays, rather than from source or a disk image."""
+    return getattr(sys, "frozen", False) and not any(location in sys.executable for location in TRANSIENT_LOCATIONS)
+
+
 def _autostart_args() -> list[str]:
     """Command that relaunches this app, used by the platform's login service."""
     if getattr(sys, "frozen", False):
         return [sys.executable]
     return [sys.executable, "-m", "printguard.server.desktop"]
+
+
+def _refresh_autostart() -> None:
+    """Repoints an existing login entry at this copy when it is the installed app.
+
+    A copy run from source or from a mounted disk image names a path that will not
+    be there at the next login, so only the installed app takes the entry over.
+    """
+    if _installed() and _autostart_enabled():
+        _set_autostart(True)
 
 
 def _macos_plist() -> Path:
@@ -421,6 +542,13 @@ def _set_autostart(enabled: bool) -> None:
                     pass
 
 
+def _shut_down(window: _Window, server: _Server) -> None:
+    """Closes the window and stops the hub with its streaming server, then ends the process."""
+    window.close()
+    server.stop()
+    os._exit(0)
+
+
 def _watch_termination(window: _Window, server: _Server) -> None:
     """Turns SIGTERM and Ctrl-C into the same clean shutdown as the tray's Quit.
 
@@ -444,9 +572,7 @@ def _watch_termination(window: _Window, server: _Server) -> None:
             pass
         logger.info("termination signal received, shutting down")
         notify.close()
-        window.close()
-        server.stop()
-        os._exit(0)
+        _shut_down(window, server)
 
     threading.Thread(target=wait, daemon=True).start()
 
@@ -469,7 +595,7 @@ def _load_icon() -> Image.Image:
     return template
 
 
-def _show_tray(icon: pystray.Icon) -> None:
+def _show_tray(icon: Any) -> None:
     """Reveals the tray icon, rebuilding it as a crisp macOS menu-bar template.
 
     pystray sizes the status-bar NSImage to the menu-bar thickness in pixels, so on Retina it
@@ -493,21 +619,61 @@ def _show_tray(icon: pystray.Icon) -> None:
     icon._status_item.button().setImage_(image)
 
 
+def _show_running_copy(port: int) -> None:
+    """Opens the dashboard of the copy already serving the port in the browser."""
+    logger.info("PrintGuard is already running on :%d, so its dashboard is opening in the browser", port)
+    webbrowser.open(_webview_url(port))
+
+
+def _reopen_from_finder(window: _Window) -> Any:
+    """Opens the window when macOS reopens the running app.
+
+    Launching a running app again never starts a second process on macOS. It sends the
+    running one a reopen request, which pystray's status item ignores.
+
+    Args:
+        window: The window to open.
+
+    Returns:
+        The application delegate, which AppKit holds only weakly, so the caller keeps it.
+    """
+    import AppKit
+
+    class ReopenDelegate(AppKit.NSObject):
+        def applicationShouldHandleReopen_hasVisibleWindows_(self, application, has_visible_windows):
+            window.open()
+            return True
+
+    delegate = ReopenDelegate.alloc().init()
+    AppKit.NSApplication.sharedApplication().setDelegate_(delegate)
+    return delegate
+
+
 def main() -> None:
     """Console entry point that serves the hub behind a tray icon on the main thread.
 
     The window runs in a child process; closing it leaves the tray and the hub
-    server running so the printer stays watched, and the tray's Quit exits.
+    server running so the printer stays watched, and the tray's Quit exits. Opened while
+    another copy is already running or still starting, it shows that copy's dashboard in the
+    browser and exits. On macOS, opening the running app again opens its window. Only the
+    installed app installs its own updates, since a copy run from source, a disk image or
+    a build vpk never packed has nowhere to put them.
     """
     _configure_environment()
     _set_windows_app_id()
     logs.setup_from_env()
     logger.info("desktop app starting (frozen=%s, data=%s)", getattr(sys, "frozen", False), os.environ["DATA_DIR"])
-    if _autostart_enabled():
-        _set_autostart(True)
     port = int(os.environ.get("PORT", "8000"))
-    server = _Server(port)
+    if _hub_running(port):
+        _show_running_copy(port)
+        return
+    updater = _updater(lambda: _shut_down(window, server))
+    server = _Server(port, updater)
     started = server.start()
+    if server.port_held and _wait_until_answering(port, threading.Event(), READY_TIMEOUT_S):
+        _show_running_copy(port)
+        return
+    _refresh_autostart()
     if started is None:
         window = _Window(html=_starting_page(), awaiting=port)
     else:
@@ -515,6 +681,9 @@ def main() -> None:
     window.open()
     if sys.platform == "darwin":
         _watch_termination(window, server)
+        reopen_delegate = _reopen_from_finder(window)
+
+    import pystray
 
     def open_window(icon: pystray.Icon, item: pystray.MenuItem) -> None:
         window.open()

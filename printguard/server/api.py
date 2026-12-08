@@ -8,22 +8,23 @@ the same tags drive both this API's bearer-scope guard and the MCP tool filter.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
-from typing import Annotated, Any, Literal
+from contextlib import asynccontextmanager
+from importlib.metadata import version as package_version
+from typing import Annotated, Any, AsyncIterator, Awaitable, Callable, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from fastapi.routing import APIRoute
+from pydantic import AfterValidator, BaseModel, ConfigDict
 
-from ..engine.engine import REQUEST_TIMEOUT_S, Engine
-from ..engine.integrations import INTEGRATIONS
-from ..engine.notifiers import NOTIFIERS
-from ..engine.reports import is_url, scrub_url, scrub_urls
+from ..engine.engine import Engine
 from ..engine.tokens import SCOPE_ORDER, expand_scope, hash_secret
-from .platform import OPEN_WAIT_S
+from .events import require_finite
 from .prints import PrintUpload, capped, file_response, receive_print
 
 logger = logging.getLogger(__name__)
@@ -68,33 +69,56 @@ class ApiAuth:
         return None
 
 
-async def scope_guard(request: Request) -> None:
-    """Rejects requests whose token does not cover the matched route's scope."""
-    auth: ApiAuth = request.app.state.api_auth
-    granted = auth.resolve(request.headers.get("authorization"), request.app.state.engine.token_scopes())
-    if granted is None:
-        logger.warning("rejected API request with missing or invalid token: %s %s", request.method, request.url.path)
-        raise HTTPException(401, "missing or invalid token", {"WWW-Authenticate": "Bearer"})
-    required = route_scope(getattr(request.scope.get("route"), "tags", None))
-    if required not in granted:
-        logger.warning("rejected API request lacking %s scope: %s %s", required, request.method, request.url.path)
-        raise HTTPException(403, f"requires {required} scope")
+class ScopedRoute(APIRoute):
+    """A route that checks the caller's token before anything of the request is read.
+
+    A dependency runs after FastAPI has read and parsed the body, so a caller
+    with no token could have the hub take in a body of any size first.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        """Wraps the route's handler in the scope check."""
+        handler = super().get_route_handler()
+
+        async def guarded(request: Request) -> Response:
+            """Rejects a request whose token does not cover this route's scope.
+
+            Raises:
+                HTTPException: 401 for a missing or invalid token, 403 for one
+                    whose scope is too narrow.
+            """
+            auth: ApiAuth = request.app.state.api_auth
+            granted = auth.resolve(request.headers.get("authorization"), request.app.state.engine.token_scopes())
+            if granted is None:
+                logger.warning("rejected API request with missing or invalid token: %s %s", request.method, request.url.path)
+                raise HTTPException(401, "missing or invalid token", {"WWW-Authenticate": "Bearer"})
+            required = route_scope(self.tags)
+            if required not in granted:
+                logger.warning("rejected API request lacking %s scope: %s %s", required, request.method, request.url.path)
+                raise HTTPException(403, f"requires {required} scope")
+            return await handler(request)
+
+        return guarded
 
 
 def get_engine(request: Request) -> Engine:
     return request.app.state.engine
 
 
+FiniteObject = Annotated[dict[str, Any], AfterValidator(require_finite)]
+
+
 class PrinterFields(BaseModel):
     name: str | None = None
     provider: str | None = None
-    config: dict[str, Any] | None = None
+    model: str | None = None
+    config: FiniteObject | None = None
 
 
 class _FiniteNumbers(BaseModel):
-    """Base for the request bodies that carry a number, refusing NaN and Infinity."""
+    """Base for the request bodies that carry a number, refusing NaN, Infinity and text or a boolean in place of one."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, strict=True)
 
 
 class MonitorFields(_FiniteNumbers):
@@ -107,6 +131,7 @@ class MonitorFields(_FiniteNumbers):
     notify: bool | None = None
     on_defect: Literal["none", "pause", "cancel"] | None = None
     cooldown_s: int | None = None
+    pause_on_camera_loss: bool | None = None
 
 
 class CameraSource(BaseModel):
@@ -133,18 +158,28 @@ class CameraPatch(_FiniteNumbers):
 
 class ProviderTest(BaseModel):
     provider: str
-    config: dict[str, Any] = {}
+    config: FiniteObject = {}
 
 
-class SettingsPatch(BaseModel):
-    notifiers: dict[str, dict[str, Any]] | None = None
-    mqtt: dict[str, Any] | None = None
+class SettingsPatch(_FiniteNumbers):
+    notifiers: dict[str, FiniteObject] | None = None
+    mqtt: FiniteObject | None = None
+    model: Literal["legacy", "light", "standard"] | None = None
     inference_runtime: Literal["auto", "litert", "onnx"] | None = None
-    preheat: list[dict[str, Any]] | None = None
+    preheat: list[FiniteObject] | None = None
+    fault_grace_s: float | None = None
+    update_check: bool | None = None
+    feedback: Literal["ask", "off"] | None = None
 
 
 class ActionBody(BaseModel):
     action: Literal["pause", "resume", "cancel"]
+
+
+class DetectionBody(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    detecting: bool
 
 
 class HeatBody(_FiniteNumbers):
@@ -162,7 +197,6 @@ class StartBody(BaseModel):
 
 
 UPLOAD_TIMEOUT_S = 600.0
-CAMERA_OPEN_TIMEOUT_S = OPEN_WAIT_S + REQUEST_TIMEOUT_S
 UPLOAD_BODY = {
     "requestBody": {
         "required": True,
@@ -170,6 +204,10 @@ UPLOAD_BODY = {
     }
 }
 MAX_FRAME_BYTES = 32 * 1024 * 1024
+CLASSIFY_IN_FLIGHT = 2
+"""Supplied images read, decoded and scored at once. One decodes to as much as 150 MB, and the rest wait their turn."""
+CLASSIFY_WAITING = 8
+"""Callers that may wait for one of those turns. One past that is refused, since each holds a connection open."""
 FRAME_BODY = {
     "requestBody": {
         "required": True,
@@ -180,16 +218,15 @@ FRAME_BODY = {
 
 class _ReadModel(BaseModel):
     """Base for the read-surface response models, documenting each field for
-    `/api/v1/docs` yet passes any unlisted field straight through and tolerates
+    `/api/v1/openapi.json` yet passes any unlisted field straight through and tolerates
     absent ones, so a response still mirrors the resource's `.public()` exactly."""
 
     model_config = ConfigDict(extra="allow")
 
 
 class LastResult(_ReadModel):
-    prediction: Literal["success", "failure", "unknown"] | None = None
-    distances: dict[str, float] | None = None
-    margin: float | None = None
+    prediction: Literal["success", "failure"] | None = None
+    defect_score: float | None = None
 
 
 class CameraOut(_ReadModel):
@@ -205,6 +242,7 @@ class CameraOut(_ReadModel):
     in_use: bool | None = None
     online: bool | None = None
     standby: bool | None = None
+    reason: str | None = None
     last_result: LastResult | None = None
     brightness: float | None = None
     contrast: float | None = None
@@ -230,11 +268,14 @@ class MonitorOut(_ReadModel):
     camera_id: str | None = None
     printer_id: str | None = None
     enabled: bool | None = None
+    override: bool | None = None
     threshold: float | None = None
     consecutive: int | None = None
     notify: bool | None = None
     on_defect: Literal["none", "pause", "cancel"] | None = None
     cooldown_s: int | None = None
+    pause_on_camera_loss: bool | None = None
+    detecting: bool | None = None
     watching: bool | None = None
     result: MonitorResult | None = None
     alert: MonitorAlert | None = None
@@ -247,87 +288,71 @@ def _find(items: list[dict[str, Any]], item_id: str, kind: str) -> dict[str, Any
     raise HTTPException(404, f"no {kind} {item_id!r}")
 
 
-def _secret_keys(adapter: Any) -> set[str]:
-    return adapter.secret_keys() if adapter else set()
-
-
-def _public_config(config: dict[str, Any], adapter: Any) -> dict[str, Any]:
-    """Drops the values an adapter's schema marks secret and scrubs the URLs left."""
-    return scrub_urls({key: value for key, value in config.items() if key not in _secret_keys(adapter)})
-
-
-def _stored_secrets(config: dict[str, Any], stored: dict[str, Any], secrets: set[str]) -> dict[str, Any]:
-    """Puts back the credentials a client could not have read.
-
-    A read gives a config with its secret fields dropped and its URLs scrubbed,
-    so a client that edits one and sends it back has neither.
-
-    Args:
-        config: The config a client sent.
-        stored: The config the engine holds for the same thing.
-        secrets: The fields its schema marks secret.
-
-    Returns:
-        The client's config, with each secret field it left out or blank and
-        each URL it sent back scrubbed taken from the stored one. A secret
-        field sent as null is cleared, which is the one way to remove one.
-    """
-    kept = {key: stored[key] for key in secrets if key in stored and config.get(key, "") == ""}
-    cleared = {key: "" for key in secrets if key in config and config[key] is None}
-    unscrubbed = {key: stored[key] for key, value in config.items() if is_url(stored.get(key)) and value == scrub_url(stored[key])}
-    return {**config, **kept, **cleared, **unscrubbed}
-
-
-def _public_printer(printer: dict[str, Any]) -> dict[str, Any]:
-    config = _public_config(printer.get("config", {}), INTEGRATIONS.get(printer.get("provider") or ""))
-    return {**printer, "config": config}
-
-
-def _public_camera(camera: dict[str, Any]) -> dict[str, Any]:
-    """Drops camera-source credentials a printer integration embedded."""
-    source = {key: value for key, value in (camera.get("source") or {}).items() if key != "access_code"}
-    if source.get("url"):
-        source["url"] = scrub_url(source["url"])
-    return {**camera, "source": source}
-
-
 def public_state(engine: Engine) -> dict[str, Any]:
-    """The engine snapshot with linked-service credentials stripped.
+    """The engine snapshot without what only the dashboard is given.
 
-    The dashboard reads the engine's full state over the WebSocket, where trust
-    is total; this read surface - REST and the MCP tools derived from it - must
-    report status without leaking the printer and notifier credentials those
-    configs embed, nor the access codes a printer-exposed camera source carries.
-    Redaction reuses the secret fields each adapter's schema already declares
-    rather than enumerating credentials here, so a notifier this version does
-    not know, whose secret fields nothing declares, is left out whole. A
-    plugin's store is left out
-    whatever the token's scope, since a plugin may keep a session or anything
-    else it was told in it, and nothing on this surface writes one.
+    The snapshot already carries no stored secret. A plugin's store is left
+    out whatever the token's scope, since a plugin may keep a session or
+    anything else it was told in it, and nothing on this surface writes one.
+    The API tokens are left out as well, since only the dashboard issues and
+    revokes them and a read token has no call to list the others.
     """
     state = engine.state_event()
+    del state["tokens"]
     state["plugins"] = [{key: value for key, value in plugin.items() if key != "config"} for plugin in state["plugins"]]
-    state["printers"] = [_public_printer(printer) for printer in state["printers"]]
-    state["cameras"] = [_public_camera(camera) for camera in state["cameras"]]
-    notifiers = state["settings"].get("notifiers", {})
-    mqtt = state["settings"].get("mqtt") or {}
-    state["settings"] = {
-        **state["settings"],
-        "notifiers": {pid: _public_config(config, NOTIFIERS[pid]) for pid, config in notifiers.items() if pid in NOTIFIERS},
-        "mqtt": {**mqtt, "password": ""} if mqtt.get("password") else mqtt,
-    }
     return state
+
+
+class Busy(Exception):
+    """As many callers as may wait for a turn are already waiting."""
+
+
+class Turns:
+    """Lets a few callers work at once and a few more wait, and refuses the rest.
+
+    A caller takes its turn before it reads the image it was sent, so the ones
+    waiting hold a connection each and no image.
+    """
+
+    def __init__(self, at_once: int, waiting: int) -> None:
+        """Sets the bounds.
+
+        Args:
+            at_once: How many may hold a turn together.
+            waiting: How many more may wait for one.
+        """
+        self._working = asyncio.Semaphore(at_once)
+        self._room = at_once + waiting
+
+    @asynccontextmanager
+    async def turn(self) -> AsyncIterator[None]:
+        """Holds a turn for the block, waiting for one if it must.
+
+        Raises:
+            Busy: If too many callers are waiting already.
+        """
+        if not self._room:
+            raise Busy("too many images are waiting to be classified, try again in a moment")
+        self._room -= 1
+        try:
+            async with self._working:
+                yield
+        finally:
+            self._room += 1
 
 
 def build_api_app(auth: ApiAuth) -> FastAPI:
     """Builds the /api/v1 sub-application, with the engine attached at startup."""
     api = FastAPI(
         title="PrintGuard API",
-        version="1",
+        version=package_version("printguard"),
+        docs_url=None,
+        redoc_url=None,
         summary="Monitor and control 3D printers through PrintGuard.",
-        dependencies=[Depends(scope_guard)],
     )
+    api.router.route_class = ScopedRoute
     api.state.api_auth = auth
+    api.state.classifying = Turns(CLASSIFY_IN_FLIGHT, CLASSIFY_WAITING)
 
     @api.exception_handler(RuntimeError)
     async def command_failed(request: Request, exc: RuntimeError) -> JSONResponse:
@@ -339,6 +364,11 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
         """Answers 422 without echoing the input, since a NaN in it cannot be written as JSON."""
         errors = [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()]
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @api.exception_handler(Busy)
+    async def turned_away(request: Request, exc: Busy) -> JSONResponse:
+        """Answers 503 to an image sent while too many are waiting to be classified."""
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
 
     @api.exception_handler(TimeoutError)
     async def command_timeout(request: Request, exc: TimeoutError) -> JSONResponse:
@@ -370,6 +400,13 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
     async def update_monitor(monitor_id: str, body: MonitorFields, engine: Engine = Depends(get_engine)) -> dict[str, Any]:
         """Updates a monitor's bindings, thresholds or defect response."""
         await engine.request({"cmd": "monitor.update", "id": monitor_id, "patch": body.model_dump(exclude_none=True)})
+        return _find(public_state(engine)["monitors"], monitor_id, "monitor")
+
+    @api.post("/monitors/{monitor_id}/detection", operation_id="set_detection", tags=["control"], response_model=MonitorOut)
+    async def set_detection(monitor_id: str, body: DetectionBody, engine: Engine = Depends(get_engine)) -> dict[str, Any]:
+        """Starts or stops a monitor's detection by hand, held until its printer next starts or finishes a print."""
+        _find(public_state(engine)["monitors"], monitor_id, "monitor")
+        await engine.request({"cmd": "monitor.update", "id": monitor_id, "patch": {"override": body.detecting}})
         return _find(public_state(engine)["monitors"], monitor_id, "monitor")
 
     @api.delete("/monitors/{monitor_id}", operation_id="remove_monitor", tags=["manage"], response_model=list[MonitorOut])
@@ -436,11 +473,7 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
 
         A secret config field left out or blank keeps its stored value, and null clears it.
         """
-        patch = body.model_dump(exclude_none=True)
-        stored = engine.printers.get(printer_id)
-        if stored and "config" in patch and patch.get("provider", stored.provider) == stored.provider:
-            patch["config"] = _stored_secrets(patch["config"], stored.config, _secret_keys(INTEGRATIONS.get(stored.provider)))
-        await engine.request({"cmd": "printer.update", "id": printer_id, "patch": patch})
+        await engine.request({"cmd": "printer.update", "id": printer_id, "patch": body.model_dump(exclude_none=True)})
         return _find(public_state(engine)["printers"], printer_id, "printer")
 
     @api.delete("/printers/{printer_id}", operation_id="remove_printer", tags=["manage"])
@@ -535,7 +568,8 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
     @api.post("/classify", operation_id="classify_frame", tags=["read"], openapi_extra=FRAME_BODY)
     async def classify_frame(request: Request, engine: Engine = Depends(get_engine)) -> dict[str, Any]:
         """Classifies a supplied JPEG frame - the model's verdict without a registered camera."""
-        return await engine.classify(b"".join([chunk async for chunk in capped(request.stream(), MAX_FRAME_BYTES)]))
+        async with api.state.classifying.turn():
+            return await engine.classify(b"".join([chunk async for chunk in capped(request.stream(), MAX_FRAME_BYTES)]))
 
     @api.post("/cameras", operation_id="add_camera", tags=["manage"], response_model=list[CameraOut])
     async def add_camera(body: CameraCreate, engine: Engine = Depends(get_engine)) -> list[dict[str, Any]]:
@@ -543,7 +577,7 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
         payload = {"cmd": "camera.add", "source": body.source.model_dump(exclude_none=True)}
         if body.name is not None:
             payload["name"] = body.name
-        await engine.request(payload, timeout=CAMERA_OPEN_TIMEOUT_S)
+        await engine.request(payload)
         return public_state(engine)["cameras"]
 
     @api.patch("/cameras/{camera_id}", operation_id="update_camera", tags=["manage"], response_model=CameraOut)
@@ -567,12 +601,12 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
     @api.post("/cameras/refresh-printers", operation_id="refresh_printer_cameras", tags=["manage"])
     async def refresh_printer_cameras(engine: Engine = Depends(get_engine)) -> list[dict[str, Any]]:
         """Re-checks every registered printer and registers any newly exposed cameras."""
-        await engine.request({"cmd": "printer.cameras.refresh"}, timeout=CAMERA_OPEN_TIMEOUT_S)
+        await engine.request({"cmd": "printer.cameras.refresh"})
         return public_state(engine)["cameras"]
 
     @api.get("/events", operation_id="recent_events", tags=["read"])
     async def recent_events(engine: Engine = Depends(get_engine)) -> list[dict[str, Any]]:
-        """Returns recent alerts, warnings, device changes and errors."""
+        """Returns recent alerts, warnings and errors."""
         return engine.recent_events()
 
     @api.patch("/settings", operation_id="update_settings", tags=["manage"])
@@ -581,13 +615,7 @@ def build_api_app(auth: ApiAuth) -> FastAPI:
 
         A notifier secret or the MQTT password left out or blank keeps its stored value, and null clears it.
         """
-        patch = body.model_dump(exclude_none=True)
-        stored = engine.settings.get("notifiers", {})
-        for provider, config in patch.get("notifiers", {}).items():
-            patch["notifiers"][provider] = _stored_secrets(config, stored.get(provider, {}), _secret_keys(NOTIFIERS.get(provider)))
-        if "mqtt" in patch:
-            patch["mqtt"] = _stored_secrets(patch["mqtt"], engine.settings.get("mqtt") or {}, {"password"})
-        await engine.request({"cmd": "settings.update", "patch": patch})
+        await engine.request({"cmd": "settings.update", "patch": body.model_dump(exclude_none=True)})
         return public_state(engine)["settings"]
 
     @api.post("/notifiers/test", operation_id="test_notifier", tags=["manage"])

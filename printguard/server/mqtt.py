@@ -4,7 +4,7 @@ A thin layer over the engine's event sink and ``request()``
 surface that owns no monitoring logic of its own. It reconciles one Home
 Assistant device per monitor through MQTT *device-based* discovery, publishes
 each monitor's state and failure snapshot, and routes inbound Home Assistant
-commands (the Enabled switch and the printer Pause/Resume/Cancel buttons) back
+commands (the Detection and Auto-detect switches and the printer Pause/Resume/Cancel buttons) back
 through ``engine.request()`` - so PrintGuard appears as a first-class,
 controllable device in Home Assistant without the engine knowing MQTT exists.
 
@@ -27,11 +27,15 @@ import json
 import logging
 import secrets
 import ssl
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Callable
 
 import aiomqtt
 
+from ..engine import logs
+from ..engine.credentials import port_in_effect
 from ..engine.integrations import HEATERS
+from ..engine.monitors import monitor_on
 from .events import ConflatedEventQueue
 
 logger = logging.getLogger(__name__)
@@ -40,13 +44,20 @@ if TYPE_CHECKING:
     from ..engine.engine import Engine
 
 RECONNECT_DELAY_S = 5.0
+COMMANDS_IN_FLIGHT = 8
+GOODBYE_TIMEOUT_S = 2.0
 KEEPALIVE_S = 30
 STATE_DEADBAND = 5.0
+BRIDGED_EVENTS = ("state", "result", "alert")
+"""The engine events the bridge acts on. Nothing else is queued, so a plugin
+socket's frames or a run of warnings cannot fill a queue a slow broker is draining."""
 CONTINUOUS_FIELDS = ("score", "progress", "nozzle_temp", "bed_temp")
 MANUFACTURER = "PrintGuard"
 MODEL = "Print monitor"
 SUPPORT_URL = "https://github.com/oliverbravery/PrintGuard"
-ENABLED_PAYLOADS = {"on": True, "true": True, "1": True, "off": False, "false": False, "0": False}
+SWITCH_PAYLOADS = {"on": True, "true": True, "1": True, "off": False, "false": False, "0": False}
+SWITCH_FIELDS = {"enabled": "enabled", "detection": "override"}
+"""The monitor field each switch's command topic sets."""
 
 
 def bridge_enabled(config: dict[str, Any]) -> bool:
@@ -79,14 +90,9 @@ def snapshot_topic(base: str, monitor_id: str) -> str:
     return f"{base}/monitor/{monitor_id}/snapshot"
 
 
-def enabled_command_topic(base: str, monitor_id: str) -> str:
-    """Topic Home Assistant publishes the Enabled switch state to."""
-    return f"{base}/monitor/{monitor_id}/enabled/set"
-
-
-def action_command_topic(base: str, monitor_id: str) -> str:
-    """Topic Home Assistant publishes a printer action to (pause/resume/cancel)."""
-    return f"{base}/monitor/{monitor_id}/printer_action/set"
+def command_topic(base: str, monitor_id: str, field: str) -> str:
+    """Topic Home Assistant publishes a monitor's switch state or printer action (pause/resume/cancel) to."""
+    return f"{base}/monitor/{monitor_id}/{field}/set"
 
 
 def device_config_topic(prefix: str, monitor_id: str) -> str:
@@ -97,11 +103,12 @@ def device_config_topic(prefix: str, monitor_id: str) -> str:
 def monitor_state(monitor: dict[str, Any], printer: dict[str, Any] | None) -> dict[str, Any]:
     """Builds the state blob a monitor's Home Assistant entities read.
 
-    Defect and watching follow the monitor's own ``alert`` and ``watching``
-    fields from the engine snapshot, which the watchdog already maintains and
-    clears, so the bridge derives no monitoring state of its own.
+    Defect, detection and watching follow the monitor's own ``alert``,
+    ``detecting`` and ``watching`` fields from the engine snapshot, which the
+    engine already maintains and clears, so the bridge derives no monitoring
+    state of its own.
     """
-    if not monitor.get("enabled"):
+    if not monitor_on(monitor):
         phase = "disabled"
     elif monitor.get("alert"):
         phase = "triggered"
@@ -112,6 +119,7 @@ def monitor_state(monitor: dict[str, Any], printer: dict[str, Any] | None) -> di
     score = monitor["result"]["score"] if monitor.get("result") else None
     payload: dict[str, Any] = {
         "enabled": "on" if monitor.get("enabled") else "off",
+        "detection": "on" if monitor.get("detecting") else "off",
         "watching": "on" if monitor.get("watching") else "off",
         "defect": "on" if monitor.get("alert") else "off",
         "state": phase,
@@ -153,7 +161,9 @@ def discovery_config(monitor: dict[str, Any], printer: dict[str, Any] | None, ve
     One device per monitor, its components sharing a single state topic and
     templating their own field out of it. Printer controls and sensors appear
     only when the monitor is bound to a printer, and a heater's temperature
-    sensor only once the printer has reported that heater.
+    sensor only once the printer has reported that heater. The Detection
+    switch starts and stops a monitor by hand, while Auto-detect, which
+    follows the printer, appears only with one.
     """
     monitor_id = monitor["id"]
 
@@ -186,15 +196,15 @@ def discovery_config(monitor: dict[str, Any], printer: dict[str, Any] | None, ve
             "value_template": "{{ value_json.state }}",
             "icon": "mdi:cctv",
         },
-        "enabled": {
+        "detection": {
             "p": "switch",
-            "unique_id": unique("enabled"),
-            "name": "Enabled",
-            "value_template": "{{ value_json.enabled }}",
+            "unique_id": unique("detection"),
+            "name": "Detection",
+            "value_template": "{{ value_json.detection }}",
             "payload_on": "on",
             "payload_off": "off",
-            "command_topic": enabled_command_topic(base, monitor_id),
-            "icon": "mdi:motion-sensor",
+            "command_topic": command_topic(base, monitor_id, "detection"),
+            "icon": "mdi:eye",
         },
         "snapshot": {
             "p": "camera",
@@ -204,8 +214,18 @@ def discovery_config(monitor: dict[str, Any], printer: dict[str, Any] | None, ve
         },
     }
     if printer:
-        action_topic = action_command_topic(base, monitor_id)
+        action_topic = command_topic(base, monitor_id, "printer_action")
         components |= {
+            "enabled": {
+                "p": "switch",
+                "unique_id": unique("enabled"),
+                "name": "Auto-detect",
+                "value_template": "{{ value_json.enabled }}",
+                "payload_on": "on",
+                "payload_off": "off",
+                "command_topic": command_topic(base, monitor_id, "enabled"),
+                "icon": "mdi:motion-sensor",
+            },
             "printer_status": {
                 "p": "sensor",
                 "unique_id": unique("printer_status"),
@@ -262,8 +282,8 @@ def route_command(topic: str, payload: str, monitors: list[dict[str, Any]]) -> d
     if monitor is None:
         return None
     value = payload.strip().lower()
-    if field == "enabled" and value in ENABLED_PAYLOADS:
-        return {"cmd": "monitor.update", "id": monitor_id, "patch": {"enabled": ENABLED_PAYLOADS[value]}}
+    if field in SWITCH_FIELDS and value in SWITCH_PAYLOADS:
+        return {"cmd": "monitor.update", "id": monitor_id, "patch": {SWITCH_FIELDS[field]: SWITCH_PAYLOADS[value]}}
     if field == "printer_action" and value in ("pause", "resume", "cancel") and monitor.get("printer_id"):
         return {"cmd": "printer.action", "id": monitor["printer_id"], "action": value}
     return None
@@ -305,6 +325,12 @@ class MqttBridge:
     Everything a monitor is announced by is retained, so the broker keeps it
     until it is cleared. The monitors announced are remembered from one session
     to the next for that, since one can be removed while the broker is away.
+
+    Home Assistant keeps a component a newer config merely leaves out, such as
+    the printer's buttons once the printer is unlinked. It drops one only when
+    told to by a config naming it with nothing but its platform, so that goes
+    out once ahead of the config without it. The components announced are
+    remembered between sessions as the monitors are.
     """
 
     def __init__(self, engine: "Engine", get_config: Callable[[], dict[str, Any]]) -> None:
@@ -313,7 +339,7 @@ class MqttBridge:
         self._queue = ConflatedEventQueue()
         self._reported: dict[str, dict[str, Any]] = {}
         self._published: dict[str, str] = {}
-        self._devices: set[str] = set()
+        self._announced: dict[str, dict[str, str]] = {}
         self._state: dict[str, Any] = {}
         self._task: asyncio.Task | None = None
         self._client_id = f"printguard-{secrets.token_hex(4)}"
@@ -330,7 +356,8 @@ class MqttBridge:
             await asyncio.gather(self._task, return_exceptions=True)
 
     def _sink(self, event: dict[str, Any]) -> None:
-        self._queue.put(event)
+        if event.get("event") in BRIDGED_EVENTS:
+            self._queue.put(event)
 
     async def _run(self) -> None:
         while True:
@@ -353,11 +380,14 @@ class MqttBridge:
     async def _session(self, config: dict[str, Any]) -> None:
         base = base_topic(config)
         prefix = discovery_prefix(config)
+        for name, topic in (("base_topic", base), ("discovery_prefix", prefix)):
+            if "+" in topic or "#" in topic:
+                raise ValueError(f"MQTT {name} cannot contain + or #")
         signature = _signature(config)
         tls_context = ssl.create_default_context() if config.get("tls") else None
         async with aiomqtt.Client(
             hostname=str(config["host"]).strip(),
-            port=int(config.get("port") or (8883 if config.get("tls") else 1883)),
+            port=port_in_effect(config),
             username=str(config.get("username") or "") or None,
             password=str(config.get("password") or "") or None,
             identifier=self._client_id,
@@ -368,16 +398,18 @@ class MqttBridge:
             self._published.clear()
             self._reported.clear()
             self._state = {}
+            self._queue = ConflatedEventQueue()
             logger.info("Home Assistant MQTT bridge connected to %s", config["host"])
+            await client.publish(status_topic(base), "online", qos=1, retain=True)
+            await client.subscribe(f"{base}/monitor/+/+/set", qos=1)
             if self._outage is not None:
                 self._outage = None
                 self._engine.emit({"event": "warning", "message": "Home Assistant MQTT reconnected", "recovered": True})
-            await client.publish(status_topic(base), "online", qos=1, retain=True)
-            await client.subscribe(f"{base}/monitor/+/+/set", qos=1)
             self._engine.add_sink(self._sink)
             tasks = [
                 asyncio.ensure_future(self._publish_loop(client, base, prefix, signature)),
                 asyncio.ensure_future(self._command_loop(client, base)),
+                asyncio.ensure_future(self._queue.overflow()),
             ]
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
@@ -385,7 +417,7 @@ class MqttBridge:
                     task.result()
             except (_Reconnect, asyncio.CancelledError):
                 with contextlib.suppress(aiomqtt.MqttError):
-                    await client.publish(status_topic(base), "offline", qos=1, retain=True)
+                    await client.publish(status_topic(base), "offline", qos=1, retain=True, timeout=GOODBYE_TIMEOUT_S)
                 raise
             finally:
                 self._engine.remove_sink(self._sink)
@@ -401,14 +433,41 @@ class MqttBridge:
             await self._handle(client, event, base, prefix)
 
     async def _command_loop(self, client: aiomqtt.Client, base: str) -> None:
-        async for message in client.messages:
-            command = route_command(str(message.topic), bytes(message.payload).decode("utf-8", "ignore"), self._state.get("monitors", []))
-            if command is None:
-                continue
-            try:
+        """Runs Home Assistant's commands side by side, in order for any one monitor or printer.
+
+        One command waiting on a slow printer must not hold up a button pressed
+        for another, so up to COMMANDS_IN_FLIGHT run at once. A burst for one
+        target still runs in the order it arrived, so pause then resume cannot
+        be reversed. A retained message is dropped: the broker replays it on
+        every connect, so a retained cancel would end a print at each restart.
+
+        Raises:
+            aiomqtt.MqttError: If the broker drops the session, as itself and not
+                in the group the task group wraps it in, so the warning gives the reason.
+        """
+        slots = asyncio.Semaphore(COMMANDS_IN_FLIGHT)
+        targets: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        try:
+            async with asyncio.TaskGroup() as running:
+                async for message in client.messages:
+                    if message.retain:
+                        continue
+                    command = route_command(str(message.topic), bytes(message.payload).decode("utf-8", "ignore"), self._state.get("monitors", []))
+                    if command is None:
+                        continue
+                    await slots.acquire()
+                    running.create_task(self._run_command(command, slots, targets[command["id"]]))
+        except ExceptionGroup as dropped:
+            raise dropped.exceptions[0] from None
+
+    async def _run_command(self, command: dict[str, Any], slots: asyncio.Semaphore, target: asyncio.Lock) -> None:
+        try:
+            async with target:
                 await self._engine.request(command)
-            except Exception as exc:
-                self._engine.emit({"event": "error", "message": f"Home Assistant command failed: {exc}"})
+        except Exception as exc:
+            self._engine.emit({"event": "error", "message": f"Home Assistant command failed: {logs.describe(exc)}"})
+        finally:
+            slots.release()
 
     async def _handle(self, client: aiomqtt.Client, event: dict[str, Any], base: str, prefix: str) -> None:
         kind = event.get("event")
@@ -426,19 +485,25 @@ class MqttBridge:
         self._state = state
         version = state.get("version", "")
         printers = {p["id"]: p for p in state.get("printers", [])}
-        desired = set()
+        desired: dict[str, dict[str, str]] = {}
         for monitor in state.get("monitors", []):
             monitor_id = monitor["id"]
-            desired.add(monitor_id)
             printer = printers.get(monitor.get("printer_id") or "")
-            await self._publish(client, device_config_topic(prefix, monitor_id), json.dumps(discovery_config(monitor, printer, version, base)))
+            config = discovery_config(monitor, printer, version, base)
+            topic = device_config_topic(prefix, monitor_id)
+            desired[monitor_id] = {key: component["p"] for key, component in config["components"].items()}
+            removed = {key: {"p": platform} for key, platform in self._announced.get(monitor_id, {}).items() if key not in desired[monitor_id]}
+            if removed:
+                await client.publish(topic, json.dumps({**config, "components": config["components"] | removed}), qos=1, retain=True)
+            await self._publish(client, topic, json.dumps(config))
+            self._announced[monitor_id] = desired[monitor_id]
             await self._publish_state(client, monitor_id, base)
-        for monitor_id in self._devices - desired:
+        for monitor_id in self._announced.keys() - desired.keys():
             for topic in (device_config_topic(prefix, monitor_id), state_topic(base, monitor_id), snapshot_topic(base, monitor_id)):
                 await client.publish(topic, "", qos=1, retain=True)
             self._published.pop(device_config_topic(prefix, monitor_id), None)
             self._reported.pop(monitor_id, None)
-        self._devices = desired
+        self._announced = desired
 
     async def _publish_state(self, client: aiomqtt.Client, monitor_id: str, base: str) -> None:
         monitor = next((m for m in self._state.get("monitors", []) if m["id"] == monitor_id), None)

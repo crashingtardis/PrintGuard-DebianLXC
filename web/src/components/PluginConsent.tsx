@@ -2,12 +2,28 @@ import { useEffect } from "react";
 import type { Finding } from "../lint";
 import { useStore } from "../store";
 import type { Permission, PluginManifest, PluginRecord } from "../types";
-import { phrase, reachesLocal } from "../urls";
+import { phrase, reachesLocal, webUrl } from "../urls";
 import { Dialog } from "./Dialog";
+
+const address = (url: string) => {
+  const parsed = webUrl(url);
+  if (parsed === null) return url;
+  const { host, pathname } = new URL(parsed);
+  return `${host}${pathname}`;
+};
+
+export function SignInAddresses({ oauth }: { oauth: PluginManifest["oauth"] }) {
+  return (
+    <ul className="text-text-2">
+      <li>Sign in at {address(oauth.authorize_url)}</li>
+      <li>Tokens from {address(oauth.token_url)}</li>
+    </ul>
+  );
+}
 
 export function PermissionList({ plugin, permissions }: { plugin: { manifest: PluginManifest }; permissions: Permission[] }) {
   const asked = permissions.filter((p) => plugin.manifest.permissions.includes(p.id));
-  if (asked.length === 0) return <span className="text-[0.7rem] text-text-2">Asks for nothing.</span>;
+  if (asked.length === 0) return <span className="text-xs text-text-2">Asks for nothing.</span>;
   return (
     <table className="perms">
       <thead>
@@ -31,7 +47,12 @@ export function PermissionList({ plugin, permissions }: { plugin: { manifest: Pl
                     ))}
                 </ul>
               )}
-              {permission.id === "oauth" && <span className="block text-text-2">{plugin.manifest.oauth.label}</span>}
+              {permission.id === "oauth" && plugin.manifest.oauth.authorize_url && (
+                <>
+                  <span className="block text-text-2">{plugin.manifest.oauth.label}</span>
+                  <SignInAddresses oauth={plugin.manifest.oauth} />
+                </>
+              )}
               {permission.id === "link:provide" && (
                 <ul className="text-text-2">
                   {Object.entries(plugin.manifest.provides).map(([channel, what]) => (
@@ -66,19 +87,20 @@ function phraseFinding(finding: Finding): string {
 function Findings({ plugin }: { plugin: PluginRecord }) {
   const findings = useStore((s) => s.pluginFindings[plugin.id]);
   const checkPlugin = useStore((s) => s.checkPlugin);
+  const reconnecting = useStore((s) => s.reconnecting);
 
   useEffect(() => {
-    checkPlugin(plugin.id);
-  }, [plugin.id]);
+    if (!reconnecting) checkPlugin(plugin.id);
+  }, [plugin.id, findings === undefined, reconnecting]);
 
-  if (findings === undefined) return <span className="block text-[0.7rem] text-text-2">Reading its code…</span>;
+  if (findings === undefined) return <span className="block text-xs text-text-2">Checking its code…</span>;
   if (findings.length === 0) {
-    return <span className="block text-[0.7rem] text-ok">Its code matches what it asks for.</span>;
+    return <span className="block text-xs text-ok">Its code matches the permissions it asks for.</span>;
   }
   return (
     <ul className="space-y-1">
       {findings.map((finding) => (
-        <li key={`${finding.kind}:${finding.what}`} className={`text-[0.7rem] ${finding.kind === "dynamic" ? "text-text-2" : "text-warn"}`}>
+        <li key={`${finding.kind}:${finding.what}`} className={`text-xs ${finding.kind === "dynamic" ? "text-text-2" : "text-warn"}`}>
           {phraseFinding(finding)}
         </li>
       ))}
@@ -96,20 +118,20 @@ export function ConsentDialog({ plugin, permissions, onClose }: { plugin: Plugin
   return (
     <Dialog title={`Enable ${plugin.manifest.name}`} onClose={onClose}>
       <div className="space-y-3">
-        <span className="block text-[0.7rem] leading-relaxed text-text-2">
+        <span className="block text-xs leading-relaxed text-text-2">
           {plugin.verified
-            ? "These bytes match PrintGuard's catalogue."
-            : "Unreviewed third-party code. Read it first."}
+            ? "Verified against PrintGuard's catalogue by hash."
+            : "Unreviewed third-party code. Check what it does before enabling it."}
         </span>
         <Findings plugin={plugin} />
         <PermissionList plugin={plugin} permissions={permissions} />
         {Object.keys(plugin.manifest.secrets).length > 0 && (
-          <span className="block text-[0.7rem] text-text-2">
-            It also needs {Object.keys(plugin.manifest.secrets).join(", ").replace(/[_-]/g, " ")}, which PrintGuard fills
-            in for it.
+          <span className="block text-xs text-text-2">
+            It also needs {Object.keys(plugin.manifest.secrets).join(", ").replace(/[_-]/g, " ")}, which PrintGuard injects
+            into requests for you.
           </span>
         )}
-        <span className="block text-[0.7rem] text-text-2">All of it or none. Disable to stop it.</span>
+        <span className="block text-xs text-text-2">Permissions are all or nothing. Disable the plugin any time to stop it.</span>
         <div className="flex gap-2">
           <button className="btn btn-primary" onClick={accept}>
             Allow and enable

@@ -1,8 +1,8 @@
-FROM bluenviron/mediamtx:1.18.2@sha256:f8628851106cc053f9175b248050bb5f362a6e65abd72297c167a1cb5a9a3be2 AS mediamtx
+FROM bluenviron/mediamtx:1.22.1@sha256:6f34ff2cb70de9822abf090b51e9a99cebf90f763b764e2364931df9cc27219a AS mediamtx
 
-FROM python:3.13-slim-trixie@sha256:3dd7cc108ec1493442514f5c2a871af6af0ec31d768ff6e378a93340c3b3db5f AS base
+FROM python:3.14-slim-trixie@sha256:0514bc76712d64f8bb48adcb95b1ab0d88c69fee95d62fe4c18ee948bee9b1e1 AS base
 
-FROM --platform=$BUILDPLATFORM node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS web
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 AS web
 WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -16,10 +16,10 @@ WORKDIR /app
 ENV UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --no-install-project --compile-bytecode $INFERENCE_EXTRA
+    uv sync --locked --no-dev --no-install-project --compile-bytecode $INFERENCE_EXTRA
 COPY printguard/ printguard/
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --compile-bytecode $INFERENCE_EXTRA
+    uv sync --locked --no-dev --compile-bytecode $INFERENCE_EXTRA
 RUN apt-get update && apt-get install -y --no-install-recommends binutils \
     && find .venv \( -name '*.cpython-*.so' -o -name '*.abi3.so' \) -exec strip --strip-debug {} +
 
@@ -47,6 +47,7 @@ COPY printguard/ printguard/
 COPY models/ models/
 COPY mediamtx.yml mediamtx.yml
 COPY THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES.md
+COPY LICENSE.md LICENSE.md
 COPY --from=web /build/web/dist static/
 ENV PATH="/app/.venv/bin:$PATH" \
     PRINTGUARD_VARIANT=$VARIANT \
@@ -61,5 +62,5 @@ ENV PATH="/app/.venv/bin:$PATH" \
 VOLUME /data
 EXPOSE 8000 8554 1935
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
-    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/api/health', timeout=4)"]
+    CMD ["python", "-c", "import os, urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/api/health', timeout=4)"]
 CMD ["printguard"]

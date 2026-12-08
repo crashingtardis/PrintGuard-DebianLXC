@@ -1,5 +1,5 @@
 import { log } from "./log";
-import { sandboxFrame } from "./plugins";
+import { sandboxFrame, storeChanges, type StoreChanges } from "./plugins";
 import type { PluginEffect, PluginRecord } from "./types";
 
 const PANEL_SANDBOX_URL = "plugin-panel.html";
@@ -15,11 +15,11 @@ const THEME_TOKENS = [
 
 export interface PanelHandlers {
   onEffects(id: string, effects: PluginEffect[]): void;
-  onStore(id: string, store: Record<string, unknown>): void;
+  onStore(id: string, changes: StoreChanges): void;
   onFailure(id: string, reason: string): void;
 }
 
-export function themeTokens(): Record<string, string> {
+function themeTokens(): Record<string, string> {
   const computed = getComputedStyle(document.body);
   return {
     ...Object.fromEntries(THEME_TOKENS.map((token) => [token, computed.getPropertyValue(token).trim()])),
@@ -31,7 +31,9 @@ export class PluginPanelHost {
   readonly id: string;
   private frame: HTMLIFrameElement;
   private port: MessagePort;
+  private stopBoot: () => void;
   private dead = false;
+  private store: Record<string, unknown>;
 
   constructor(
     record: PluginRecord,
@@ -42,12 +44,14 @@ export class PluginPanelHost {
     private handlers: PanelHandlers,
   ) {
     this.id = record.id;
+    this.store = record.config;
     const sandbox = sandboxFrame(PANEL_SANDBOX_URL, `${record.manifest.name} panel`, this.receive, (reason) => this.fail(reason));
     this.frame = sandbox.frame;
     this.port = sandbox.port;
+    this.stopBoot = sandbox.stop;
     this.frame.className = "block h-24 w-full border-0 bg-transparent transition-[height] duration-150";
     container.appendChild(this.frame);
-    this.port.postMessage({ t: "init", html, assets, state, theme: themeTokens(), store: record.config });
+    this.port.postMessage({ t: "init", html, assets, state, theme: themeTokens(), store: record.config, secrets: record.secrets_set, sound: record.granted.includes("sound") });
   }
 
   private receive = (data: any) => {
@@ -56,18 +60,24 @@ export class PluginPanelHost {
     } else if (data?.t === "size") {
       this.frame.style.height = `${Math.min(Number(data.height) || 0, MAX_HEIGHT_PX)}px`;
     } else if (data?.t === "store") {
-      this.handlers.onStore(this.id, data.store ?? {});
+      const held = this.store;
+      this.store = data.store ?? {};
+      this.handlers.onStore(this.id, storeChanges(held, this.store));
     } else if (data?.t === "failed") {
       this.fail(String(data.message));
     }
   };
 
-  update(state: Record<string, unknown>, store?: Record<string, unknown>): void {
-    this.port.postMessage({ t: "state", state, store, theme: themeTokens() });
+  update(state: Record<string, unknown>, secrets: string[]): void {
+    this.port.postMessage({ t: "state", state, secrets, theme: themeTokens() });
   }
 
   event(event: Record<string, unknown>): void {
     this.port.postMessage({ t: "event", event });
+  }
+
+  act(name: string, arg: unknown): void {
+    this.port.postMessage({ t: "action", name, arg });
   }
 
   private fail(reason: string): void {
@@ -79,6 +89,7 @@ export class PluginPanelHost {
 
   close(): void {
     this.dead = true;
+    this.stopBoot();
     this.port.close();
     this.frame.remove();
   }

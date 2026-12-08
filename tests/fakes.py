@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterable, AsyncIterator
 from urllib.parse import urlparse
 
 import numpy as np
 import websockets
 
-from printguard.engine.platform import Frame, Notice
+from printguard.engine import vision
+from printguard.engine.platform import Frame, Notice, Redirects
 
 
 class FakeSource:
@@ -30,8 +31,9 @@ class FakeSource:
         return Frame(rgb=rgb, seq=float(seq), ts=time.time())
 
     def set_monitoring(self, active: bool) -> None:
+        if self.standby == active:
+            self.online = active
         self.standby = not active
-        self.online = active
 
     def close(self) -> None:
         self.online = False
@@ -43,6 +45,7 @@ class FakeSocket:
     def __init__(self, url: str, arrived: Any) -> None:
         self.url = url
         self.arrived = arrived
+        self.public_only = False
         self.sent: list[str] = []
         self.closed = False
 
@@ -93,9 +96,83 @@ class FakeFileStore:
             raise FileNotFoundError(key)
         return self.blobs[key]
 
+    async def append(self, key: str, data: bytes) -> int:
+        offset = len(self.blobs.get(key, b""))
+        self.blobs[key] = self.blobs.get(key, b"") + data
+        return offset
+
+    async def read_range(self, key: str, offset: int, size: int) -> bytes:
+        return (await self.read(key))[offset : offset + size]
+
     async def remove(self, key: str) -> None:
         await asyncio.sleep(0)
         self.blobs.pop(key, None)
+
+
+class FakeUpdater:
+    """Stands in for the desktop app's Velopack updater, counting what it was asked to do."""
+
+    def __init__(self, version: str | None = "2.3.0") -> None:
+        self.version = version
+        self.failing = False
+        self.downloads = 0
+        self.installs = 0
+
+    async def download(self) -> str | None:
+        self.downloads += 1
+        if self.failing:
+            raise RuntimeError("the release feed is unreachable")
+        return self.version
+
+    async def install(self) -> None:
+        self.installs += 1
+
+
+class FakePluginRuntime:
+    """A plugin runtime that runs nothing, so an engine counts as running plugins."""
+
+    def attach(self, request: Any, failed: Any) -> None:
+        pass
+
+    def on_event(self, event: dict[str, Any]) -> None:
+        pass
+
+    async def reload(self, running: Any, failed_gates: Any) -> None:
+        pass
+
+    async def serve(self, plugin_id: str, request: dict[str, Any]) -> None:
+        return None
+
+    async def authorise(self, request: dict[str, Any]) -> None:
+        return None
+
+    def gate_paths(self) -> tuple[str, ...]:
+        return ()
+
+    async def close(self) -> None:
+        pass
+
+
+NOTIFIER_REPLIES: dict[str, tuple[int, Any]] = {
+    "ntfy": (200, {"id": "sPs71M8A2T", "time": 1, "event": "message", "topic": "topic"}),
+    "://disc/": (204, ""),
+    "api.pushover.net": (200, {"status": 1, "request": "r"}),
+    "api.telegram.org": (200, {"ok": True, "result": {}}),
+}
+"""What each alert service answers a delivery with, by what the address the tests reach it on holds."""
+
+
+def model_assets(prototypes: dict[str, np.ndarray] | None = None, grey: bool = True) -> vision.Assets:
+    """Assets for a 224 pixel model, scored against ``prototypes`` or reading its own probability."""
+    return vision.Assets(
+        name="Test",
+        size=224,
+        resize_shortest=256,
+        grey=grey,
+        mean=np.array([0.485, 0.456, 0.406], dtype=np.float32),
+        std=np.array([0.229, 0.224, 0.225], dtype=np.float32),
+        prototypes=prototypes,
+    )
 
 
 class FakePlatform:
@@ -107,12 +184,15 @@ class FakePlatform:
     version = "2.1.0"
     update_repo = "o/r"
     update_asset: str | None = None
-    plugin_runtime = None
+    updater: Any = None
+    secrets: frozenset[str] = frozenset()
 
     def __init__(self, infer_s: float = 0.05, failing: bool = False) -> None:
+        self.plugin_runtime: Any = FakePluginRuntime()
         self.infer_s = infer_s
         self.failing = failing
         self.device_status = "Printing"
+        self.device_progress = 40.0
         self.reject_actions = False
         self.action_delay_s = 0.0
         self.action_started = asyncio.Event()
@@ -127,13 +207,15 @@ class FakePlatform:
         self.released_cameras: list[str] = []
         self.devices: list[dict[str, Any]] = []
         self.state: dict[str, Any] = {}
-        self.inference_runtime = "auto"
+        self.inference_runtime = "onnx"
+        self.model = "light"
         self.files = FakeFileStore()
         self.notices: list[Notice] = []
 
     async def configure(self, settings: dict[str, Any]) -> None:
-        """Records the selected inference runtime."""
-        self.inference_runtime = settings["inference_runtime"]
+        """Records the selected model and the runtime it runs on, ONNX for ``auto``."""
+        self.model = settings["model"]
+        self.inference_runtime = "onnx" if settings["inference_runtime"] == "auto" else settings["inference_runtime"]
 
     def take_notices(self) -> list[Notice]:
         notices, self.notices = self.notices, []
@@ -144,8 +226,7 @@ class FakePlatform:
         if self.inference_blocked:
             await asyncio.Event().wait()
         await asyncio.sleep(self.infer_s)
-        distances = {"success": 9.0, "failure": 1.0} if self.failing else {"success": 1.0, "failure": 9.0}
-        return {"prediction": "failure" if self.failing else "success", "distances": distances, "margin": 8.0}
+        return {"prediction": "failure", "defect_score": 1.0} if self.failing else {"prediction": "success", "defect_score": 0.0}
 
     async def discover_cameras(self) -> list[dict[str, Any]]:
         return list(self.devices)
@@ -158,20 +239,42 @@ class FakePlatform:
     async def release_camera(self, camera_id: str, source: dict[str, Any]) -> None:
         self.released_cameras.append(camera_id)
 
-    async def open_socket(self, url: str, arrived: Any) -> "FakeSocket":
+    async def open_socket(self, url: str, arrived: Any, public_only: bool = False) -> "FakeSocket":
         socket = FakeSocket(url, arrived)
+        socket.public_only = public_only
         self.sockets.append(socket)
         arrived("open", "")
         return socket
 
-    async def http(self, method: str, url: str, **kwargs: Any) -> tuple[int, Any]:
+    async def http(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json: dict[str, Any] | None = None,
+        data: bytes | AsyncIterable[bytes] | None = None,
+        binary: bool = False,
+        timeout: float = 10.0,
+        redirects: Redirects = "follow",
+        max_bytes: int | None = None,
+        public_only: bool = False,
+    ) -> tuple[int, Any]:
+        if hasattr(data, "__aiter__"):
+            data = b"".join([chunk async for chunk in data])
         self.http_calls.append((method, url))
-        self.http_requests.append({"method": method, "url": url, **kwargs})
+        self.http_requests.append(
+            {"method": method, "url": url, "headers": headers, "json": json, "data": data, "binary": binary,
+             "timeout": timeout, "redirects": redirects, "max_bytes": max_bytes, "public_only": public_only}
+        )
         hostname = urlparse(url).hostname or ""
         if url in self.responses:
             return self.responses[url]
         if hostname == "api.github.com":
             return 200, self.releases
+        for service, reply in NOTIFIER_REPLIES.items():
+            if service in url:
+                return reply
         if hostname == "sentry.io" or hostname.endswith(".sentry.io"):
             return self.report_status, {}
         if method == "POST" and "/api/job" in url:
@@ -179,7 +282,11 @@ class FakePlatform:
             await asyncio.sleep(self.action_delay_s)
         if self.reject_actions and method == "POST" and "/api/job" in url:
             raise RuntimeError("printer refused")
-        return 200, {"state": self.device_status, "progress": {"completion": 40.0}, "job": {"file": {"name": "benchy.gcode"}}}
+        if method == "POST" and ("/api/job" in url or "/api/printer/" in url):
+            return 204, ""
+        if method == "POST" and url.endswith("/api/files/local"):
+            return 201, {"files": {}, "done": True, "effectiveSelect": True, "effectivePrint": True}
+        return 200, {"state": self.device_status, "progress": {"completion": self.device_progress}, "job": {"file": {"name": "benchy.gcode"}}}
 
     async def encode_jpeg(self, rgb: np.ndarray) -> bytes | None:
         return b"\xff\xd8fake"

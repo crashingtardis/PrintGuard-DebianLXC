@@ -1,54 +1,35 @@
 import { create } from "zustand";
-import { currentLayout } from "./layout";
-import { log } from "./log";
+import { releasePages, unseenReleases, type Release } from "./guide";
+import { alertOutcome } from "./history";
+import { section } from "./layout";
 import type { Finding } from "./lint";
-import { PluginPanelHost } from "./panel";
-import { commandAllowed, LINK_ACTIONS, outboundLink, outboundRequest, outboundSocket, PluginHost, projectEvent, projectState, type PluginTarget } from "./plugins";
-import { play, playFile } from "./sound";
+import { log } from "./log";
+import { applyOptimistic, commandFor, settle, withoutKeys, type OptimisticEntry, type OptimisticKind } from "./optimistic";
+import { createPluginRuntime } from "./pluginRuntime";
+import { extOf, FORMATS, sendPrint, type PrintDraft } from "./prints";
+import { recordedFrameKey } from "./review";
 import { readStored, writeStored } from "./storage";
 import { published, resumePublishers, stopPublishing } from "./stream";
-import { applyTheme, measureCover } from "./theme";
-import { openIn } from "./urls";
-import { extOf, FORMATS, sendPrint, type PrintDraft } from "./prints";
+import { applyTheme } from "./theme";
 import { withPreview, type ParsedToolpath } from "./toolpath";
-import type { Camera, CameraSource, CatalogueEntry, EngineLink, EngineState, Layout, LayoutSection, Monitor, MonitorHistory, PluginEffect, PluginNode, PluginRecord, PrintFile, Review, ScorePoint, UpdateRelease } from "./types";
+import type { AdapterConfig, Camera, CameraSource, CatalogueEntry, EngineLink, EngineState, LayoutSection, MonitorHistory, PluginNode, Review, ScorePoint, UpdateRelease } from "./types";
+import { openIn } from "./urls";
+import { connectHub } from "./ws";
 
 const HISTORY_LIMIT = 240;
-const MAX_BACKGROUND_CHARS = 3 * 1024 * 1024;
-const BACKGROUND_IMAGE = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
 const DOWNLOAD_URL_LIFETIME_MS = 60_000;
-const MAX_NOTICE_CHARS = 200;
 const UPDATE_DEBOUNCE_MS = 250;
-const RECONNECT_DELAY_MS = 1500;
-const HUB_SILENCE_LIMIT_MS = 10_000;
+const REMOVAL = /^(camera|monitor|print)\.remove$/;
+const BOOT_DROPS_BEFORE_HINT = 3;
+const HUB_NOT_ANSWERING = "The hub is not answering. Check the address, and that a proxy forwards WebSockets and the Origin header";
+const INTRO_SEEN_KEY = "pg.intro.seen";
+const UPDATE_OFFERED_KEY = "pg.update.offered";
+const RECONNECTING = "The hub is reconnecting, so that wasn't sent. Try again in a moment.";
 const updateTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 
-type OptimisticKind = "camera" | "monitor" | "print" | "settings";
-
-interface OptimisticEntry {
-  kind: OptimisticKind;
-  id?: string;
-  patch: Record<string, unknown>;
-  reqId: string | null;
-}
-
-function applyOptimistic(engine: EngineState, overlay: Record<string, OptimisticEntry>): EngineState {
-  let cameras = engine.cameras;
-  let monitors = engine.monitors;
-  let prints = engine.prints;
-  let settings = engine.settings;
-  for (const entry of Object.values(overlay)) {
-    if (entry.kind === "camera") cameras = cameras.map((c) => (c.id === entry.id ? ({ ...c, ...entry.patch } as Camera) : c));
-    else if (entry.kind === "monitor") monitors = monitors.map((m) => (m.id === entry.id ? ({ ...m, ...entry.patch } as Monitor) : m));
-    else if (entry.kind === "print") prints = prints.map((p) => (p.id === entry.id ? ({ ...p, ...entry.patch } as PrintFile) : p));
-    else settings = { ...settings, ...entry.patch } as EngineState["settings"];
-  }
-  return { ...engine, cameras, monitors, prints, settings };
-}
-
-function commandFor(entry: OptimisticEntry): Record<string, unknown> {
-  if (entry.kind === "settings") return { cmd: "settings.update", patch: entry.patch };
-  return { cmd: `${entry.kind}.update`, id: entry.id, patch: entry.patch };
+export function savedChannels(engine: EngineState | null): Record<string, AdapterConfig> {
+  const withSecretsOnly = Object.fromEntries(Object.keys(engine?.secrets_set?.notifiers ?? {}).map((provider) => [provider, {}]));
+  return { ...withSecretsOnly, ...engine?.settings.notifiers };
 }
 
 function appendScore(history: Record<string, ScorePoint[]>, monitorId: string, point: ScorePoint): Record<string, ScorePoint[]> {
@@ -66,15 +47,13 @@ function saveBase64(filename: string, base64: string, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_LIFETIME_MS);
 }
 
-const INTRO_SEEN_KEY = "pg.intro.seen";
-
 export interface Toast {
   id: number;
   kind: "info" | "alert" | "error";
   text: string;
 }
 
-export type DialogKind = "cameras" | "printers" | "prints" | "monitor" | "settings" | "update" | "guide" | "intro" | "report" | "more" | null;
+export type DialogKind = "monitor" | "camera" | "printer" | "update" | "guide" | "intro" | "whats_new" | "report" | null;
 
 export interface Upload {
   id: number;
@@ -86,7 +65,6 @@ export interface StagedPrint {
   id: number;
   file: File;
 }
-export type SettingsTabId = "appearance" | "alerts" | "plugins" | "mqtt" | "updates" | "api" | "advanced";
 
 interface PgStore {
   phase: "booting" | "ready";
@@ -99,28 +77,24 @@ interface PgStore {
   discovering: boolean;
   printerTest: { target: string; ok: boolean; status?: string; error?: string } | null;
   testing: string | null;
-  notifyTest: { provider: string; ok: boolean; error?: string } | null;
+  notifyTest: { target: string; ok: boolean; error?: string } | null;
+  outcome: { req_id: string; error: string | null } | null;
   testingNotifier: string | null;
   reportResult: { ok: boolean; error?: string } | null;
   releases: UpdateRelease[];
   pending: Record<string, { req_id: string; cmd: string }>;
   toasts: Toast[];
-  detailId: string | null;
-  statsMonitorId: string | null;
-  reviewId: string | null;
   reviewData: Record<string, Review>;
-  printId: string | null;
   uploads: Upload[];
   staged: StagedPrint[];
   historyData: Record<string, MonitorHistory | null>;
   snapshotCache: Record<string, string>;
   dialog: DialogKind;
-  settingsTab: SettingsTabId | null;
-  focusCameraId: string | null;
+  whatsNew: Release[];
   createdToken: { name: string; secret: string } | null;
   customising: boolean;
   optimistic: Record<string, OptimisticEntry>;
-  savedAt: number | null;
+  savedAt: Record<string, number>;
   pluginTrees: Record<string, PluginNode | null>;
   pluginFindings: Record<string, Finding[]>;
   background: { id: string; image: string } | null;
@@ -130,39 +104,37 @@ interface PgStore {
   pluginFailures: Record<string, string>;
   catalogue: CatalogueEntry[] | null;
   pluginPages: Record<string, Record<string, string>>;
-  pluginAct(id: string, action: string, arg: unknown): void;
+  pluginAct(id: string, action: string, arg: unknown, toPanel?: boolean): void;
   checkPlugin(id: string): void;
   mountPanel(id: string, container: HTMLElement | null): void;
   fetchCatalogue(): void;
   fetchPluginPage(id: string): void;
-  installPlugin(source: Record<string, unknown>, zip?: string): void;
+  installPlugin(source: Record<string, unknown>, zip?: string): boolean;
   setCustomising(on: boolean): void;
-  mutateLayout(key: keyof Layout, fn: (section: LayoutSection) => LayoutSection): void;
+  mutateLayout(fn: (section: LayoutSection) => LayoutSection): void;
   resetLayout(): void;
   send(cmd: Record<string, unknown>): string | null;
   isPending(cmd: string, id?: string): boolean;
   updateCamera(id: string, patch: Record<string, unknown>): void;
   updateMonitor(id: string, patch: Record<string, unknown>): void;
   updatePrint(id: string, patch: Record<string, unknown>): void;
-  updateSettings(patch: Record<string, unknown>): void;
+  updateSettings(patch: Record<string, unknown>, scope?: string): void;
   flushUpdates(): void;
   discover(): void;
-  openDialog(dialog: DialogKind, focusCameraId?: string | null): void;
-  openSettings(tab?: SettingsTabId): void;
-  openDetail(id: string | null): void;
-  openStats(id: string | null): void;
+  openDialog(dialog: DialogKind): void;
+  openWhatsNew(releases: Release[]): void;
+  leavePage(sectionChanged: boolean): void;
   fetchHistory(monitorId: string): void;
-  openReview(id: string | null): void;
   fetchReview(id: string): void;
-  openPrint(id: string | null): void;
   stagePrints(files: File[]): void;
   unstage(id: number): void;
-  uploadPrint(draft: PrintDraft, thumbnailFrom: ParsedToolpath | null): void;
+  uploadPrint(draft: PrintDraft, thumbnailFrom: ParsedToolpath | null, signal: AbortSignal): Promise<void>;
   fetchSnapshot(monitorId: string, id: string): void;
+  fetchRecordedFrame(reviewId: string, index: number): void;
   clearCreatedToken(): void;
-  testPrinter(target: string, provider: string, config: Record<string, string>): void;
+  testPrinter(target: string, provider: string, config: AdapterConfig, id?: string): void;
   addPublishedCamera(name: string, path: string): void;
-  testNotifier(provider: string, config: Record<string, string>): void;
+  testNotifier(target: string, provider: string, config: AdapterConfig): void;
   signIn(pluginId: string): void;
   toast(kind: Toast["kind"], text: string): void;
 }
@@ -174,58 +146,15 @@ const nextReqId = () => `${TAB_ID}-${++reqSeq}`;
 const issuedHere = (reqId: unknown) => typeof reqId === "string" && reqId.startsWith(`${TAB_ID}-`);
 let uploadSeq = 0;
 let resumed = false;
-
-function connectHub(onEvent: (event: any) => void, onUp: () => void, onDown: () => void): EngineLink {
-  let socket: WebSocket;
-  let closed = false;
-  const open = () => {
-    const opening = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws`);
-    socket = opening;
-    let connected = false;
-    let silence: ReturnType<typeof setTimeout>;
-    const drop = () => {
-      clearTimeout(silence);
-      opening.onclose = opening.onmessage = null;
-      if (closed) return;
-      log("warn", "hub socket closed, reconnecting");
-      if (connected) onDown();
-      setTimeout(open, RECONNECT_DELAY_MS);
-    };
-    const expectTick = () => {
-      clearTimeout(silence);
-      silence = setTimeout(() => {
-        log("warn", "hub socket went silent");
-        opening.close();
-        drop();
-      }, HUB_SILENCE_LIMIT_MS);
-    };
-    opening.onopen = () => {
-      log("info", "hub socket connected");
-      connected = true;
-      expectTick();
-      onUp();
-    };
-    opening.onmessage = (msg) => {
-      expectTick();
-      onEvent(JSON.parse(msg.data));
-    };
-    opening.onclose = drop;
-  };
-  open();
-  return {
-    send: (cmd) => {
-      if (socket.readyState !== WebSocket.OPEN) return false;
-      socket.send(JSON.stringify(cmd));
-      return true;
-    },
-    close: () => {
-      closed = true;
-      socket.close();
-    },
-  };
-}
+const toastedStartupWarnings = new Set<string>();
 
 export const useStore = create<PgStore>((set, get) => {
+  let droppedWhileBooting = 0;
+  let lastSnapshot: EngineState | null = null;
+  const publishRequests = new Map<string, string>();
+  const signInTabs = new Map<string, Window | null>();
+  const registeredPublishers = new Set<string>();
+
   const clearPending = (reqId?: string) => {
     if (reqId == null) return;
     set((s) => {
@@ -243,39 +172,49 @@ export const useStore = create<PgStore>((set, get) => {
     return req_id;
   };
 
-  const forgetUnshownSnapshots = () => {
-    if (get().reviewId === null && get().statsMonitorId === null) set({ snapshotCache: {} });
-  };
+  const plugins = createPluginRuntime(get, set, sendSilent, RECONNECTING);
+
+  const withDeviceState = (engine: EngineState, printerId: string, deviceState: EngineState["printers"][number]["device_state"]): EngineState => ({
+    ...engine,
+    printers: engine.printers.map((p) => (p.id === printerId ? { ...p, device_state: deviceState } : p)),
+  });
 
   const flushKey = (key: string) => {
     delete updateTimers[key];
     const entry = get().optimistic[key];
     if (!entry) return;
-    const reqId = sendSilent(commandFor(entry));
-    set((s) => (s.optimistic[key] ? { optimistic: { ...s.optimistic, [key]: { ...s.optimistic[key], reqId } } } : s));
+    const reqId = sendSilent(commandFor({ ...entry, patch: entry.unsent }));
+    const carried = Object.fromEntries(Object.keys(entry.unsent).map((field) => [field, reqId]));
+    set((s) =>
+      s.optimistic[key]
+        ? { optimistic: { ...s.optimistic, [key]: { ...s.optimistic[key], unsent: {}, sent: { ...s.optimistic[key].sent, ...carried } } } }
+        : s,
+    );
+  };
+
+  const dropUpdate = (key: string) => {
+    clearTimeout(updateTimers[key]);
+    delete updateTimers[key];
+    set((s) => ({ optimistic: withoutKeys(s.optimistic, [key]) }));
   };
 
   const queueUpdate = (key: string, kind: OptimisticKind, id: string | undefined, patch: Record<string, unknown>) => {
     set((s) => {
       const prev = s.optimistic[key];
-      const entry: OptimisticEntry = { kind, id, patch: { ...(prev?.patch ?? {}), ...patch }, reqId: null };
+      const entry: OptimisticEntry = {
+        kind,
+        id,
+        patch: { ...(prev?.patch ?? {}), ...patch },
+        unsent: { ...(prev?.unsent ?? {}), ...patch },
+        sent: withoutKeys(prev?.sent ?? {}, Object.keys(patch)),
+      };
       const optimistic = { ...s.optimistic, [key]: entry };
-      return { optimistic, savedAt: null, engine: s.engine ? applyOptimistic(s.engine, optimistic) : s.engine };
+      const { [key]: _resaving, ...savedAt } = s.savedAt;
+      return { optimistic, savedAt, engine: s.engine ? applyOptimistic(s.engine, optimistic) : s.engine };
     });
     clearTimeout(updateTimers[key]);
     updateTimers[key] = setTimeout(() => flushKey(key), UPDATE_DEBOUNCE_MS);
   };
-
-  const showBackground = (next: { id: string; image: string } | null) => {
-    set({ background: next });
-    void measureCover(next?.image ?? null);
-  };
-
-  const hosts = new Map<string, PluginHost>();
-  const codeRequests = new Map<string, string>();
-  const publishRequests = new Map<string, string>();
-  const signInTabs = new Map<string, Window | null>();
-  const registeredPublishers = new Set<string>();
 
   const stopUnregisteredPublishers = (cameras: Camera[]) => {
     for (const path of [...published.keys()]) {
@@ -285,16 +224,18 @@ export const useStore = create<PgStore>((set, get) => {
   };
 
   const dropInFlight = () => {
-    codeRequests.clear();
+    plugins.dropInFlight();
     for (const path of publishRequests.values()) registeredPublishers.add(path);
     publishRequests.clear();
+    for (const tab of signInTabs.values()) tab?.close();
+    signInTabs.clear();
     set((s) => ({
       pending: {},
       discovering: false,
       testing: null,
       testingNotifier: null,
       reportResult: "report.send" in s.pending ? { ok: false, error: "the connection to the hub dropped" } : s.reportResult,
-      optimistic: Object.fromEntries(Object.entries(s.optimistic).map(([key, entry]) => [key, { ...entry, reqId: null }])),
+      optimistic: Object.fromEntries(Object.entries(s.optimistic).map(([key, entry]) => [key, { ...entry, unsent: entry.patch, sent: {} }])),
     }));
   };
 
@@ -303,215 +244,67 @@ export const useStore = create<PgStore>((set, get) => {
       clearTimeout(updateTimers[key]);
       flushKey(key);
     }
-  };
-  const savedConfigs = new Map<string, string>();
-  const writingConfigs = new Map<string, string>();
-
-  const panels = new Map<string, PluginPanelHost>();
-
-  const pluginState = (plugin: PluginRecord) => {
-    const engine = get().engine;
-    return engine ? projectState(engine, plugin.granted, engine.plugin_permissions) : {};
-  };
-
-  const pluginTargets = (plugin: PluginRecord): PluginTarget[] =>
-    plugin.manifest.surfaces
-      .filter((surface) => surface === "monitor" || surface === "settings")
-      .flatMap((surface) => (get().engine?.monitors ?? []).map((monitor) => ({ id: monitor.id, surface })));
-
-  const perform = (id: string, effects: PluginEffect[]) => {
-    const engine = get().engine;
-    const plugin = engine?.plugins.find((p) => p.id === id);
-    if (!engine || !plugin) return;
-    for (const effect of effects) {
-      if (effect.kind === "command" && effect.cmd) {
-        const name = String(effect.cmd.cmd);
-        if (commandAllowed(name, plugin.granted, engine.plugin_permissions)) sendSilent(effect.cmd);
-        else get().toast("error", `${plugin.manifest.name} tried to run ${name} without permission`);
-      } else if (effect.kind === "http" && effect.request) {
-        sendSilent(outboundRequest(id, effect.request));
-      } else if (effect.kind === "socket" && effect.request) {
-        sendSilent(outboundSocket(id, String(effect.action), effect.request));
-      } else if (effect.kind === "link" && effect.request && LINK_ACTIONS.includes(String(effect.action))) {
-        sendSilent(outboundLink(id, String(effect.action), effect.request));
-      } else if (effect.kind === "notify") {
-        if (plugin.granted.includes("notify")) {
-          get().toast("info", `${plugin.manifest.name}: ${String(effect.text ?? "").slice(0, MAX_NOTICE_CHARS)}`);
-        }
-      } else if (effect.kind === "sound") {
-        const file = effect.asset ? get().pluginAssets[id]?.[effect.asset] : undefined;
-        if (!plugin.granted.includes("sound")) continue;
-        if (effect.asset) file && playFile(file);
-        else play(effect.tones ?? []);
-      } else if (effect.kind === "background") {
-        if (!plugin.granted.includes("background")) continue;
-        const image = String(effect.image ?? "");
-        showBackground(image.length <= MAX_BACKGROUND_CHARS && BACKGROUND_IMAGE.test(image) ? { id, image } : null);
-      } else if (effect.kind === "log") {
-        log("info", `plugin ${id}:`, effect.text);
-      }
-    }
-  };
-
-  const handlers = {
-    onView: (id: string, tree: PluginNode | null, targets: Record<string, PluginNode | null>) =>
-      set((s) => ({ pluginTrees: { ...s.pluginTrees, [id]: tree }, pluginViews: { ...s.pluginViews, [id]: targets } })),
-    onEffects: perform,
-    onStore: (id: string, config: Record<string, unknown>) => {
-      const serialised = JSON.stringify(config);
-      if (savedConfigs.get(id) === serialised) return;
-      savedConfigs.set(id, serialised);
-      writingConfigs.set(id, serialised);
-      sendSilent({ cmd: "plugin.update", id, patch: { config } });
-    },
-    onFailure: (id: string, failure: string) => {
-      dropHosts((hosted) => hosted === id);
-      set((s) => ({ pluginFailures: { ...s.pluginFailures, [id]: failure } }));
-      get().toast("error", `Plugin ${id} stopped: ${failure}`);
-    },
-  };
-
-  const dropHosts = (matches: (id: string) => boolean) => {
-    for (const [id, host] of hosts) {
-      if (!matches(id)) continue;
-      host.close();
-      hosts.delete(id);
-    }
-  };
-
-  const syncPlugins = (engine: EngineState) => {
-    const wanted = new Set(engine.plugins.filter((p) => p.enabled && p.files.includes("plugin.js")).map((p) => p.id));
-    dropHosts((id) => !wanted.has(id));
-    if (get().background && !engine.plugins.some((p) => p.id === get().background?.id && p.enabled)) showBackground(null);
-    for (const [id, panel] of panels) {
-      if (engine.plugins.some((p) => p.id === id && p.enabled)) continue;
-      panel.close();
-      panels.delete(id);
-      set((s) => ({ pluginPanels: Object.fromEntries(Object.entries(s.pluginPanels).filter(([key]) => key !== id)) }));
-    }
-    const stale = Object.keys(get().pluginFailures).filter((id) => !engine.plugins.some((p) => p.id === id && p.enabled));
-    if (stale.length) {
-      set((s) => ({ pluginFailures: Object.fromEntries(Object.entries(s.pluginFailures).filter(([id]) => !stale.includes(id))) }));
-    }
-    const missing = new Set(
-      [
-        ...[...wanted].filter((id) => !hosts.has(id)),
-        ...engine.plugins.filter((p) => p.enabled && p.files.includes("panel.html") && !get().pluginPanels[p.id]).map((p) => p.id),
-      ].filter((id) => !get().pluginFailures[id]),
-    );
-    for (const id of missing) {
-      if ([...codeRequests.values()].includes(id)) continue;
-      codeRequests.set(sendSilent({ cmd: "plugin.code", id }), id);
-    }
-    for (const [id, host] of hosts) {
-      const plugin = engine.plugins.find((p) => p.id === id);
-      if (!plugin) continue;
-      const landed = JSON.stringify(plugin.config);
-      if (writingConfigs.get(plugin.id) === landed) writingConfigs.delete(plugin.id);
-      const moved = !writingConfigs.has(plugin.id) && savedConfigs.get(plugin.id) !== landed;
-      if (moved) savedConfigs.set(plugin.id, landed);
-      void host.update(pluginState(plugin), pluginTargets(plugin), moved ? plugin.config : undefined);
-    }
-    for (const [id, panel] of panels) {
-      const plugin = engine.plugins.find((p) => p.id === id);
-      if (plugin) panel.update(pluginState(plugin));
-    }
-  };
-
-  const forwardToPlugin = (id: string, event: Record<string, unknown>) => {
-    const engine = get().engine;
-    const plugin = engine?.plugins.find((p) => p.id === id);
-    if (!engine || !plugin) return;
-    const seen = projectEvent(event, engine.plugin_events, plugin.granted, engine.plugin_permissions, engine.plugin_event_permissions);
-    if (!seen) return;
-    void hosts.get(id)?.event(seen, pluginState(plugin), pluginTargets(plugin));
-    panels.get(id)?.event(seen);
-  };
-
-  const readPlugin = async (id: string, sources: Record<string, string>) => {
-    const engine = get().engine;
-    const plugin = engine?.plugins.find((p) => p.id === id);
-    if (!engine || !plugin) return;
-    const { lint } = await import("./lint");
-    const findings = lint(plugin.manifest, sources, engine.plugin_permissions, engine.plugin_event_permissions);
-    set((s) => ({ pluginFindings: { ...s.pluginFindings, [id]: findings } }));
-  };
-
-  const startPlugin = (id: string, sources: Record<string, string>, assets: Record<string, string>) => {
-    const engine = get().engine;
-    const plugin = engine?.plugins.find((p) => p.id === id);
-    if (!engine || !plugin || !plugin.enabled) return;
-    const types = engine.plugin_assets ?? {};
-    const blobs: Record<string, Blob> = {};
-    const files: Record<string, string> = {};
-    const text: Record<string, string> = {};
-    for (const [name, data] of Object.entries(assets)) {
-      const type = types[name.split(".").pop() ?? ""];
-      if (!type) continue;
-      const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
-      blobs[name] = new Blob([bytes], { type });
-      if (type.startsWith("text/") || type === "application/json") text[name] = new TextDecoder().decode(bytes);
-      else files[name] = URL.createObjectURL(blobs[name]);
-    }
-    for (const url of Object.values(get().pluginAssets[id] ?? {})) URL.revokeObjectURL(url);
-    set((s) => ({ pluginAssets: { ...s.pluginAssets, [id]: files } }));
-    savedConfigs.set(id, JSON.stringify(plugin.config));
-    set((s) => {
-      const { [id]: _dropped, ...rest } = s.pluginFailures;
-      return { pluginFailures: rest };
-    });
-    if (sources["panel.html"]) {
-      set((s) => ({ pluginPanels: { ...s.pluginPanels, [id]: { html: sources["panel.html"], assets: blobs } } }));
-    }
-    if (!hosts.has(id) && sources["plugin.js"]) {
-      const host = new PluginHost(plugin, sources["plugin.js"], text, handlers);
-      hosts.set(id, host);
-      void host.update(pluginState(plugin), pluginTargets(plugin));
-    }
+    plugins.resendUnsaved();
   };
 
   const onEvent = (event: any) => {
     for (const plugin of get().engine?.plugins ?? []) {
       if (event.id !== undefined && event.id !== plugin.id) continue;
-      if (plugin.enabled && plugin.manifest.events.includes(event.event)) forwardToPlugin(plugin.id, event);
+      if (plugin.enabled && plugin.manifest.events.includes(event.event)) plugins.forward(plugin.id, event);
     }
     switch (event.event) {
       case "state": {
         clearPending(event.req_id);
         publishRequests.delete(event.req_id);
+        plugins.onStateAck(event.req_id);
         const server = event as EngineState;
-        let optimistic = get().optimistic;
-        const had = Object.keys(optimistic).length > 0;
-        if (event.req_id != null && had) {
-          optimistic = Object.fromEntries(Object.entries(optimistic).filter(([, e]) => e.reqId !== event.req_id));
+        if (get().engine && get().engine!.version !== server.version) {
+          location.reload();
+          return;
         }
-        const cleared = had && Object.keys(optimistic).length === 0;
-        const firstRun = get().phase !== "ready" && !readStored(INTRO_SEEN_KEY);
+        lastSnapshot = server;
+        const optimistic = event.req_id == null ? get().optimistic : settle(get().optimistic, event.req_id);
+        const acknowledged = Object.keys(get().optimistic).filter((key) => !(key in optimistic));
+        const firstSnapshot = get().phase !== "ready";
+        const firstRun = firstSnapshot && !readStored(INTRO_SEEN_KEY);
+        const unseen = firstSnapshot && !firstRun ? unseenReleases(server) : [];
+        const showWhatsNew = releasePages(server, unseen).length > 0;
+        const ready = server.installs_updates ? server.update?.ready : null;
+        const offerUpdate = Boolean(ready) && !firstRun && !showWhatsNew && !get().dialog && readStored(UPDATE_OFFERED_KEY) !== ready;
+        if (offerUpdate) writeStored(UPDATE_OFFERED_KEY, ready!);
         const engine = Object.keys(optimistic).length ? applyOptimistic(server, optimistic) : server;
         let history = get().history;
         for (const monitor of server.monitors) {
           if (monitor.result) history = appendScore(history, monitor.id, monitor.result);
         }
         applyTheme(engine.settings?.theme ?? "system", engine.settings?.themes ?? [], engine.settings?.glass);
-        const monitorIds = new Set(server.monitors.map((m) => m.id));
-        const present = (monitorId: string | null) => (monitorId !== null && monitorIds.has(monitorId) ? monitorId : null);
         set((s) => ({
           engine,
           history,
           optimistic,
-          detailId: present(s.detailId),
-          statsMonitorId: present(s.statsMonitorId),
-          reviewId: server.reviews.some((r) => r.id === s.reviewId && monitorIds.has(r.monitor_id)) ? s.reviewId : null,
+          outcome: issuedHere(event.req_id) ? { req_id: event.req_id, error: null } : s.outcome,
           phase: "ready",
-          ...(cleared ? { savedAt: Date.now() } : {}),
-          ...(firstRun ? { dialog: "intro" as const } : {}),
+          savedAt: { ...s.savedAt, ...Object.fromEntries(acknowledged.map((key) => [key, Date.now()])) },
+          ...(firstRun
+            ? { dialog: "intro" as const }
+            : showWhatsNew
+              ? { dialog: "whats_new" as const, whatsNew: unseen }
+              : offerUpdate
+                ? { dialog: "update" as const }
+                : {}),
         }));
+        if (showWhatsNew) sendSilent({ cmd: "settings.update", patch: { whats_new_seen: server.version } });
+        for (const warning of server.startup_warnings ?? []) {
+          if (toastedStartupWarnings.has(warning)) continue;
+          toastedStartupWarnings.add(warning);
+          get().toast("alert", warning);
+        }
         stopUnregisteredPublishers(server.cameras);
         if (!resumed) {
           resumed = true;
           void resumePublishers(server.cameras, (reason) => get().toast("error", `publishing stopped: ${reason}`));
         }
-        syncPlugins(engine);
+        plugins.sync(engine);
         break;
       }
       case "plugin_page": {
@@ -519,13 +312,9 @@ export const useStore = create<PgStore>((set, get) => {
         set((s) => ({ pluginPages: { ...s.pluginPages, [event.id]: event.page ?? {} } }));
         break;
       }
-      case "plugin_code": {
-        if (codeRequests.get(event.req_id) !== event.id) break;
-        codeRequests.delete(event.req_id);
-        void readPlugin(event.id, event.sources);
-        startPlugin(event.id, event.sources, event.assets ?? {});
+      case "plugin_code":
+        plugins.onCode(event.req_id, event.id, event.sources, event.assets ?? {});
         break;
-      }
       case "plugin_oauth": {
         clearPending(event.req_id);
         if (signInTabs.has(event.req_id)) openIn(signInTabs.get(event.req_id)!, event.url);
@@ -533,9 +322,8 @@ export const useStore = create<PgStore>((set, get) => {
         break;
       }
       case "plugin_effect":
-        perform(event.id, [event.effect]);
+        plugins.perform(event.id, [event.effect]);
         break;
-
       case "catalogue":
         clearPending(event.req_id);
         set({ catalogue: event.plugins });
@@ -545,7 +333,7 @@ export const useStore = create<PgStore>((set, get) => {
         break;
       case "alert": {
         const name = get().engine?.monitors.find((m) => m.id === event.monitor_id)?.name ?? "monitor";
-        get().toast("alert", `Defect on ${name}, ${(event.score * 100).toFixed(0)}% (${event.action})`);
+        get().toast("alert", [`Defect on ${name}, ${(event.score * 100).toFixed(0)}%`, alertOutcome(event.action)].filter(Boolean).join(", "));
         break;
       }
       case "history":
@@ -568,6 +356,10 @@ export const useStore = create<PgStore>((set, get) => {
         clearPending(event.req_id);
         set((s) => ({ snapshotCache: { ...s.snapshotCache, [event.id]: `data:image/jpeg;base64,${event.jpeg}` } }));
         break;
+      case "recording_frame":
+        clearPending(event.req_id);
+        set((s) => ({ snapshotCache: { ...s.snapshotCache, [recordedFrameKey(event.id, event.index)]: `data:image/jpeg;base64,${event.jpeg}` } }));
+        break;
       case "print_started": {
         clearPending(event.req_id);
         const engine = get().engine;
@@ -579,11 +371,8 @@ export const useStore = create<PgStore>((set, get) => {
       case "device": {
         clearPending(event.req_id);
         const { event: _kind, printer_id, req_id: _req, ...device_state } = event;
-        set((s) =>
-          s.engine
-            ? { engine: { ...s.engine, printers: s.engine.printers.map((p) => (p.id === printer_id ? { ...p, device_state } : p)) } }
-            : s,
-        );
+        if (lastSnapshot) lastSnapshot = withDeviceState(lastSnapshot, printer_id, device_state);
+        set((s) => (s.engine ? { engine: withDeviceState(s.engine, printer_id, device_state) } : s));
         break;
       }
       case "discovered":
@@ -593,7 +382,7 @@ export const useStore = create<PgStore>((set, get) => {
         if (issuedHere(event.req_id)) set((s) => ({ printerTest: { ...event, target: s.testing ?? "" }, testing: null }));
         break;
       case "notify_test":
-        if (issuedHere(event.req_id)) set({ notifyTest: event, testingNotifier: null });
+        if (issuedHere(event.req_id)) set((s) => ({ notifyTest: { ...event, target: s.testingNotifier ?? "" }, testingNotifier: null }));
         break;
       case "report_sent":
         if (issuedHere(event.req_id)) set({ reportResult: event });
@@ -625,14 +414,17 @@ export const useStore = create<PgStore>((set, get) => {
         }
         signInTabs.get(event.req_id)?.close();
         signInTabs.delete(event.req_id);
+        plugins.onError(event.req_id);
+        const optimistic = event.req_id != null ? settle(get().optimistic, event.req_id) : get().optimistic;
+        const engine = lastSnapshot ? applyOptimistic(lastSnapshot, optimistic) : get().engine;
+        if (engine) applyTheme(engine.settings?.theme ?? "system", engine.settings?.themes ?? [], engine.settings?.glass);
         set((s) => ({
           discovering: failed === "discover" ? false : s.discovering,
           testing: failed === "printer.test" ? null : s.testing,
           testingNotifier: failed === "notify.test" ? null : s.testingNotifier,
-          optimistic:
-            event.req_id != null
-              ? Object.fromEntries(Object.entries(s.optimistic).filter(([, e]) => e.reqId !== event.req_id))
-              : s.optimistic,
+          outcome: event.req_id != null ? { req_id: event.req_id, error: event.message } : s.outcome,
+          optimistic,
+          engine,
         }));
         break;
       }
@@ -654,9 +446,12 @@ export const useStore = create<PgStore>((set, get) => {
         set({ reconnecting: false });
         resendUnsaved();
       },
-      () => {
-        dropInFlight();
-        set({ bootMsg: "Reconnecting", reconnecting: true });
+      (wasUp) => {
+        if (wasUp) {
+          dropInFlight();
+          set({ reconnecting: true });
+        }
+        if (get().phase === "booting" && ++droppedWhileBooting >= BOOT_DROPS_BEFORE_HINT) set({ bootMsg: HUB_NOT_ANSWERING });
       },
     ),
     engine: null,
@@ -666,27 +461,23 @@ export const useStore = create<PgStore>((set, get) => {
     printerTest: null,
     testing: null,
     notifyTest: null,
+    outcome: null,
     testingNotifier: null,
     reportResult: null,
     releases: [],
     pending: {},
     toasts: [],
-    detailId: null,
-    statsMonitorId: null,
-    reviewId: null,
     reviewData: {},
-    printId: null,
     uploads: [],
     staged: [],
     historyData: {},
     snapshotCache: {},
     dialog: null,
-    settingsTab: null,
-    focusCameraId: null,
+    whatsNew: [],
     createdToken: null,
     customising: false,
     optimistic: {},
-    savedAt: null,
+    savedAt: {},
     pluginTrees: {},
     pluginViews: {},
     pluginFindings: {},
@@ -697,12 +488,7 @@ export const useStore = create<PgStore>((set, get) => {
     catalogue: null,
     pluginPages: {},
 
-    pluginAct(id, action, arg) {
-      const plugin = get().engine?.plugins.find((p) => p.id === id);
-      const host = hosts.get(id);
-      if (plugin && host) void host.act(action, arg, pluginState(plugin), pluginTargets(plugin));
-    },
-
+    pluginAct: plugins.act,
 
     fetchCatalogue() {
       get().send({ cmd: "plugin.catalogue" });
@@ -713,34 +499,20 @@ export const useStore = create<PgStore>((set, get) => {
     },
 
     installPlugin(source, zip) {
-      get().send({ cmd: "plugin.install", source, ...(zip ? { zip } : {}) });
+      return get().send({ cmd: "plugin.install", source, ...(zip ? { zip } : {}) }) !== null;
     },
 
-    mountPanel(id, container) {
-      panels.get(id)?.close();
-      panels.delete(id);
-      const engine = get().engine;
-      const plugin = engine?.plugins.find((p) => p.id === id);
-      const source = get().pluginPanels[id];
-      if (!container || !engine || !plugin || !source) return;
-      panels.set(id, new PluginPanelHost(plugin, container, source.html, source.assets, pluginState(plugin), handlers));
-    },
-
-    checkPlugin(id) {
-      if (get().pluginFindings[id] || [...codeRequests.values()].includes(id)) return;
-      const reqId = get().send({ cmd: "plugin.code", id });
-      if (reqId) codeRequests.set(reqId, id);
-    },
+    mountPanel: plugins.mountPanel,
+    checkPlugin: plugins.check,
 
     setCustomising(on) {
       set({ customising: on });
     },
 
-    mutateLayout(key, fn) {
+    mutateLayout(fn) {
       const engine = get().engine;
       if (!engine) return;
-      const base = currentLayout(engine.settings.layout);
-      get().updateSettings({ layout: { ...base, [key]: fn(base[key]) } });
+      get().updateSettings({ layout: { monitors: fn(section(engine.settings.layout)) } });
     },
 
     resetLayout() {
@@ -753,9 +525,11 @@ export const useStore = create<PgStore>((set, get) => {
       if (get().link?.send({ ...cmd, req_id })) {
         const key = typeof cmd.id === "string" ? `${cmdType}:${cmd.id}` : cmdType;
         set((s) => ({ pending: { ...s.pending, [key]: { req_id, cmd: cmdType } } }));
+        const removed = REMOVAL.exec(cmdType)?.[1];
+        if (removed && typeof cmd.id === "string") dropUpdate(`${removed}:${cmd.id}`);
         return req_id;
       }
-      get().toast("error", "The hub is reconnecting, so that wasn't sent. Try again in a moment.");
+      get().toast("error", RECONNECTING);
       return null;
     },
 
@@ -776,8 +550,8 @@ export const useStore = create<PgStore>((set, get) => {
       queueUpdate(`print:${id}`, "print", id, patch);
     },
 
-    updateSettings(patch) {
-      queueUpdate("settings", "settings", undefined, patch);
+    updateSettings(patch, scope) {
+      queueUpdate(scope ? `settings:${scope}` : "settings", "settings", undefined, patch);
     },
 
     flushUpdates() {
@@ -788,65 +562,31 @@ export const useStore = create<PgStore>((set, get) => {
     },
 
     discover() {
-      set({ discovered: null, discovering: true });
-      get().send({ cmd: "discover" });
+      set({ discovered: null, discovering: get().send({ cmd: "discover" }) !== null });
     },
 
-    openDialog(dialog, focusCameraId = null) {
+    openDialog(dialog) {
       get().flushUpdates();
       if (get().dialog === "intro") writeStored(INTRO_SEEN_KEY, "1");
-      set({
-        dialog,
-        discovered: null,
-        printerTest: null,
-        notifyTest: null,
-        reportResult: null,
-        focusCameraId,
-        createdToken: null,
-        settingsTab: null,
-      });
+      set({ dialog, reportResult: null });
     },
 
-    openSettings(settingsTab = "alerts") {
-      get().flushUpdates();
-      set({
-        dialog: "settings",
-        discovered: null,
-        printerTest: null,
-        notifyTest: null,
-        reportResult: null,
-        focusCameraId: null,
-        createdToken: null,
-        settingsTab,
-      });
+    openWhatsNew(releases) {
+      set({ whatsNew: releases });
+      get().openDialog("whats_new");
     },
 
-    openDetail(detailId) {
+    leavePage(sectionChanged) {
       get().flushUpdates();
-      set({ detailId, printerTest: null });
-    },
-
-    openStats(statsMonitorId) {
-      get().flushUpdates();
-      set({ statsMonitorId });
-      forgetUnshownSnapshots();
+      set(sectionChanged ? { discovered: null, printerTest: null, notifyTest: null, createdToken: null, savedAt: {}, snapshotCache: {} } : { snapshotCache: {} });
     },
 
     fetchHistory(monitorId) {
       sendSilent({ cmd: "history.get", monitor_id: monitorId });
     },
 
-    openReview(reviewId) {
-      set({ reviewId });
-      forgetUnshownSnapshots();
-    },
-
     fetchReview(id) {
       sendSilent({ cmd: "review.get", id });
-    },
-
-    openPrint(printId) {
-      set({ printId });
     },
 
     stagePrints(files) {
@@ -862,14 +602,13 @@ export const useStore = create<PgStore>((set, get) => {
       set((s) => ({ staged: s.staged.filter((p) => p.id !== id) }));
     },
 
-    uploadPrint(draft, thumbnailFrom) {
+    uploadPrint(draft, thumbnailFrom, signal) {
       const id = ++uploadSeq;
       set((s) => ({ uploads: [...s.uploads, { id, name: draft.name || draft.file.name, progress: 0 }] }));
-      (thumbnailFrom ? withPreview(draft.file, thumbnailFrom).catch(() => draft.file) : Promise.resolve(draft.file))
+      return (thumbnailFrom ? withPreview(draft.file, thumbnailFrom).catch(() => draft.file) : Promise.resolve(draft.file))
         .then((body) =>
-          sendPrint(draft, body, (progress) => set((s) => ({ uploads: s.uploads.map((u) => (u.id === id ? { ...u, progress } : u)) }))),
+          sendPrint(draft, body, (progress) => set((s) => ({ uploads: s.uploads.map((u) => (u.id === id ? { ...u, progress } : u)) })), signal),
         )
-        .catch((err: Error) => get().toast("error", `${draft.file.name}: ${err.message}`))
         .finally(() => set((s) => ({ uploads: s.uploads.filter((u) => u.id !== id) })));
     },
 
@@ -878,13 +617,18 @@ export const useStore = create<PgStore>((set, get) => {
       sendSilent({ cmd: "snapshot.get", monitor_id: monitorId, id });
     },
 
+    fetchRecordedFrame(reviewId, index) {
+      if (get().snapshotCache[recordedFrameKey(reviewId, index)]) return;
+      sendSilent({ cmd: "recording.frame", id: reviewId, index });
+    },
+
     clearCreatedToken() {
       set({ createdToken: null });
     },
 
-    testPrinter(target, provider, config) {
-      set({ printerTest: null, testing: target });
-      get().send({ cmd: "printer.test", provider, config });
+    testPrinter(target, provider, config, id) {
+      const asked = get().send({ cmd: "printer.test", provider, config, id }) !== null;
+      set({ printerTest: null, testing: asked ? target : null });
     },
 
     addPublishedCamera(name, path) {
@@ -893,9 +637,9 @@ export const useStore = create<PgStore>((set, get) => {
       else stopPublishing(path);
     },
 
-    testNotifier(provider, config) {
-      set({ notifyTest: null, testingNotifier: provider });
-      get().send({ cmd: "notify.test", provider, config });
+    testNotifier(target, provider, config) {
+      const asked = get().send({ cmd: "notify.test", provider, config }) !== null;
+      set({ notifyTest: null, testingNotifier: asked ? target : null });
     },
 
     signIn(pluginId) {

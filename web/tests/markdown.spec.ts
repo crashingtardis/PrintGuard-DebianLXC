@@ -84,6 +84,41 @@ test("a README's images and links resolve against its repository", async ({ page
   expect(html).toContain('<a href="https://example.com/" target="_blank" rel="noreferrer">site</a>');
 });
 
+test("a plugin README draws pictures from its own repository and from nowhere else", async ({ page }) => {
+  const { html } = await rendered(
+    page,
+    [
+      "![own](docs/shot.png) ![up](../shared.png) ![inline](data:image/gif;base64,R0lGODlhAQABAAAAACw=)",
+      "![tracker](https://tracker.example/pixel.gif) ![probe](http://192.168.1.1/logo.png) ![scheme-less](//tracker.example/p.gif)",
+      "![other repo](https://raw.githubusercontent.com/x/y/abc/shot.png)",
+    ].join("\n\n"),
+    { base: README, imagePrefixes: ["https://raw.githubusercontent.com/o/r/abc/"] },
+  );
+  expect([...html.matchAll(/src="([^"]*)"/g)].map((match) => match[1])).toEqual([
+    "https://raw.githubusercontent.com/o/r/abc/plugin/docs/shot.png",
+    "https://raw.githubusercontent.com/o/r/abc/shared.png",
+    "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+  ]);
+});
+
+test("an imported plugin README draws only the pictures it carries", async ({ page }) => {
+  const { html } = await rendered(page, "![carried](shot.png) ![away](https://tracker.example/p.gif) ![hub](/api/v1/state)", {
+    sources: { "shot.png": "data:image/png;base64,AAAA" },
+    imagePrefixes: [],
+  });
+  expect([...html.matchAll(/src="([^"]*)"/g)].map((match) => match[1])).toEqual(["data:image/png;base64,AAAA"]);
+});
+
+test("a README picture named after an Object property is not a carried one", async ({ page }) => {
+  const names = ["constructor", "toString", "__proto__", "hasOwnProperty"];
+  const markdown = names.map((name) => `![x](${name})`).join(" ");
+  const carried = { sources: { "shot.png": "data:image/png;base64,AAAA" }, imagePrefixes: [] };
+  const withMedia = await rendered(page, markdown, { ...carried, skip: ["shot.png"] });
+  const withoutMedia = await rendered(page, markdown, { sources: {}, imagePrefixes: [] });
+  expect(withMedia.html).not.toContain("<img");
+  expect(withoutMedia.html).not.toContain("<img");
+});
+
 test("release notes open their relative links on GitHub at that release", async ({ page }) => {
   const release = {
     version: "2.5.1",
@@ -96,7 +131,7 @@ test("release notes open their relative links on GitHub at that release", async 
   const engine = {
     event: "state", version: "2.5.1", update: null, cameras: [], printers: [], prints: [], reviews: [], monitors: [],
     tokens: [], notifiers: [], integrations: [],
-    settings: { notifiers: {}, update_check: true, theme: "dark", themes: [], layout: {}, preheat: [] },
+    settings: { notifiers: {}, update_check: true, whats_new_seen: "2.5.1", theme: "dark", themes: [], layout: {}, preheat: [] },
     stats: { inference_device: "CPU", infer_ms: 1, capacity_fps: 1 },
     plugins: [], plugin_permissions: [], plugin_events: {}, plugin_assets: {},
   };

@@ -67,8 +67,7 @@ const ctx = {
   background(image) { __effects.push({ kind: "background", image: String(image) }); },
   log(text) { __effects.push({ kind: "log", text: String(text) }); },
 };
-delete globalThis.print;
-delete globalThis.console;
+for (const name of ["print", "console", "gc", "scriptArgs", "argv0", "execArgv"]) delete globalThis[name];
 new Function("plugin", '"use strict";' + __input.worker)(plugin);
 let __result = null;
 if (__input.kind === "event" || __input.kind === "tick") {
@@ -225,9 +224,15 @@ class WasmPluginRuntime:
         slower than its own event rate would otherwise accumulate calls without
         bound. An event carrying an id is an answer to one plugin's own request,
         so it goes to that plugin rather than to everything listening.
+
+        A state event that closes a command is kept for what workers read but
+        never delivered, since the engine's own tick is what makes ``state`` a
+        once a second event and a plugin's commands must not wake it again.
         """
         if event.get("event") == "state":
             self._state = event
+            if event.get("req_id") is not None:
+                return
         addressed = event.get("id")
         for sandbox in list(self._sandboxes.values()):
             plugin = sandbox.plugin
@@ -237,6 +242,7 @@ class WasmPluginRuntime:
                 continue
             seen = plugins.project_event(event, plugin.granted)
             if seen:
+                self._busy.add(plugin.id)
                 asyncio.ensure_future(self._invoke(sandbox, "event", event=seen))
 
     async def reload(self, running: list[Plugin], failed_gates: set[str]) -> None:
@@ -244,7 +250,8 @@ class WasmPluginRuntime:
 
         Args:
             running: The enabled plugins.
-            failed_gates: Plugins holding ``gate`` that stopped on a failure.
+            failed_gates: Plugins that were gating and stopped on a failure, or
+                that the hub stood down or could not read at start.
         """
         async with self._lock:
             self._failed_gates = set(failed_gates)
@@ -333,12 +340,13 @@ class WasmPluginRuntime:
         healthy gate and lock everybody out.
         """
         plugin = sandbox.plugin
+        started_with = plugin.config
         request = {
             "kind": kind,
             "event": payload.get("event", {}),
             "request": payload.get("request", {}),
             "state": plugins.project_state(self._state, plugin.granted),
-            "store": plugin.config,
+            "store": started_with,
             "assets": plugins.text_assets(plugin.assets),
         }
         self._busy.add(plugin.id)
@@ -357,15 +365,22 @@ class WasmPluginRuntime:
             return None
         finally:
             self._busy.discard(plugin.id)
-        await self._store(plugin, output.get("store"))
+        await self._store(plugin, started_with, output.get("store"))
         await self._perform(plugin, output["effects"])
         return output.get("result")
 
-    async def _store(self, plugin: Plugin, store: Any) -> None:
-        if not isinstance(store, dict) or store == plugin.config or self._request is None:
+    async def _store(self, plugin: Plugin, started_with: dict[str, Any], store: Any) -> None:
+        """Sends the keys a worker's call wrote and removed, which the engine applies over whatever the plugin has stored by now.
+
+        Writing the whole store back would undo anything the dashboard or a
+        route saved to another key while the call ran.
+        """
+        if not isinstance(store, dict) or store == started_with or self._request is None:
             return
+        written = {key: value for key, value in store.items() if started_with.get(key) != value}
+        removed = sorted(started_with.keys() - store.keys())
         try:
-            await self._request({"cmd": "plugin.update", "id": plugin.id, "patch": {"config": store}})
+            await self._request({"cmd": "plugin.update", "id": plugin.id, "patch": {"store": {"written": written, "removed": removed}}})
         except Exception as exc:
             logger.warning("plugin %s could not save its data: %s", plugin.id, exc)
 
@@ -396,6 +411,6 @@ class WasmPluginRuntime:
                 elif kind in plugins.UI_EFFECTS:
                     await self._request({"cmd": "plugin.effect", "id": plugin.id, "effect": effect})
                 elif kind == "log":
-                    logger.info("plugin %s: %s", plugin.id, str(effect["text"])[:400])
+                    logger.info("plugin %s: %s", plugin.id, "".join(char if char.isprintable() else " " for char in str(effect["text"])[:400]))
             except Exception as exc:
                 logger.warning("plugin %s effect %s refused: %s", plugin.id, kind, exc)

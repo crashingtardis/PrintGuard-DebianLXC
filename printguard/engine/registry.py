@@ -9,7 +9,9 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Generic, Protocol, TypeVar
 
+from . import credentials
 from .cameras import CAMERA_DEFAULTS
+from .integrations import INTEGRATIONS
 from .monitors import monitor_watching
 from .platform import FrameSource
 
@@ -77,6 +79,8 @@ class Camera:
         inferring: Whether an inference on this camera is in flight.
         in_use: Whether an enabled monitor is bound to this camera.
         online: Whether the frame source is currently delivering frames.
+        reason: Why the last attempt to open the source failed, or None while
+            it has not or the camera is open. Not persisted.
     """
 
     id: str
@@ -99,6 +103,7 @@ class Camera:
     next_due: float = 0.0
     last_done: float = 0.0
     last_result: dict[str, Any] | None = None
+    reason: str | None = None
     frame_source: FrameSource | None = field(default=None, repr=False)
 
     @property
@@ -126,21 +131,26 @@ class Camera:
         self.last_result = result
 
     def public(self) -> dict[str, Any]:
-        """Serialises the camera with live stats for the state event."""
+        """Serialises the camera with live stats for the state event, its source without credentials.
+
+        The allocated and achieved rates read 0 while the camera is offline,
+        since the last ones measured are not being achieved.
+        """
         return {
             "id": self.id,
             "name": self.name,
-            "source": self.source,
+            "source": credentials.public_config(self.source, credentials.SOURCE_SECRETS),
             "printer_id": self.printer_id,
             "declared": self.declared,
             "max_fps": round(self.max_fps, 2),
             "detect_fps": round(self.detect_fps, 2),
-            "target_fps": round(self.target_fps, 2),
-            "achieved_fps": round(self.achieved_fps, 2),
+            "target_fps": round(self.target_fps if self.online else 0.0, 2),
+            "achieved_fps": round(self.achieved_fps if self.online else 0.0, 2),
             "inferring": self.inferring,
             "in_use": self.in_use,
             "online": self.online,
             "standby": self.standby,
+            "reason": self.reason,
             "last_result": self.last_result,
             "brightness": round(self.brightness, 2),
             "contrast": round(self.contrast, 2),
@@ -175,6 +185,7 @@ class Printer:
         id: Stable identifier used across the protocol.
         name: Display name.
         provider: Integration adapter id (octoprint, klipper, elegoo, prusa, bambu, …).
+        model: The printer model the user typed, sent with reviewed frames, or empty.
         config: Connection values matching the adapter's schema.
         device_state: Last normalised state polled from the service, or None.
         reported_status: The last status the service could actually report,
@@ -185,6 +196,7 @@ class Printer:
     name: str
     provider: str
     config: dict[str, Any]
+    model: str = ""
     device_state: dict[str, Any] | None = None
     reported_status: str | None = None
 
@@ -209,19 +221,27 @@ class Printer:
         return changed
 
     def public(self) -> dict[str, Any]:
-        """Serialises the printer with its live state for the state event."""
+        """Serialises the printer with its live state for the state event.
+
+        The config goes without its secret fields, which ``secrets_set`` names
+        where one is stored. A provider this version has no adapter for
+        declares none, so every field of its config is taken as one.
+        """
+        secrets = INTEGRATIONS[self.provider].secret_keys() if self.provider in INTEGRATIONS else set(self.config)
         return {
             "id": self.id,
             "name": self.name,
             "provider": self.provider,
-            "config": self.config,
+            "model": self.model,
+            "config": credentials.public_config(self.config, secrets),
+            "secrets_set": credentials.secrets_set(self.config, secrets),
             "device_state": self.device_state,
             "online": self.online,
         }
 
     def persisted(self) -> dict[str, Any]:
         """Serialises only what is needed to restore the printer on boot."""
-        return {"id": self.id, "name": self.name, "provider": self.provider, "config": self.config, "reported_status": self.reported_status}
+        return {"id": self.id, "name": self.name, "provider": self.provider, "model": self.model, "config": self.config, "reported_status": self.reported_status}
 
 
 @dataclass
@@ -427,11 +447,17 @@ class CameraRegistry(Registry[Camera]):
         """Cameras eligible for inference, meaning in use, online and attached."""
         return [c for c in self.values() if c.in_use and c.online]
 
-    def sync_in_use(self, monitors: dict[str, dict[str, Any]], printers: "PrinterRegistry") -> None:
+    def sync_in_use(self, monitors: dict[str, dict[str, Any]], printers: "PrinterRegistry", awaited: set[str]) -> None:
         """Recomputes in_use flags from the monitors currently watching.
 
         A camera nothing watches is no longer inferred on, so its achieved rate
         goes back to zero and is measured afresh when it is watched again.
+
+        Args:
+            monitors: Every monitor, keyed by id.
+            printers: The printers those monitors may be linked to.
+            awaited: Ids of cameras that keep capturing though nothing watches
+                them, so a paused print is told when its camera is back.
         """
         bound = {m["camera_id"] for m in monitors.values() if monitor_watching(m, printers)}
         for camera in self.values():
@@ -439,7 +465,7 @@ class CameraRegistry(Registry[Camera]):
             if not camera.in_use:
                 camera.achieved_fps = camera.last_done = 0.0
             if camera.frame_source:
-                camera.frame_source.set_monitoring(camera.in_use)
+                camera.frame_source.set_monitoring(camera.in_use or camera.id in awaited)
 
 
 class PrinterRegistry(Registry[Printer]):

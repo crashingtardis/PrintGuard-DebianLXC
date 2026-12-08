@@ -1,6 +1,6 @@
 import type { HeaterName } from "./components/PrinterControls";
 import { tooLargeToDraw, type ToolpathSource } from "./toolpath";
-import type { EngineState, PrintFile, PrintMeta, Printer } from "./types";
+import type { Camera, EngineState, PrintFile, PrintMeta, Printer } from "./types";
 
 export const FORMATS = ["gcode", "gco", "g", "bgcode", "3mf"];
 export const ACCEPT = [...FORMATS.map((format) => `.${format}`), "application/octet-stream"].join(",");
@@ -49,6 +49,11 @@ export function eligiblePrinters(engine: EngineState, print: PrintFile): Printer
   );
 }
 
+export function bedCamera(engine: EngineState, printerId: string): Camera | undefined {
+  const monitored = engine.monitors.find((m) => m.printer_id === printerId)?.camera_id;
+  return engine.cameras.find((c) => c.id === monitored) ?? engine.cameras.find((c) => c.printer_id === printerId);
+}
+
 export function formatDuration(seconds: number): string {
   const minutes = Math.round(seconds / 60);
   const h = Math.floor(minutes / 60);
@@ -69,7 +74,8 @@ export function formatBytes(bytes: number): string {
 
 export function ago(ts: number): string {
   const s = Math.max(0, Date.now() / 1000 - ts);
-  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))}m ago`;
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
 }
@@ -164,8 +170,9 @@ function errorDetail(status: number, body: string): string {
   }
 }
 
-export function sendPrint(draft: PrintDraft, body: Blob, onProgress: (fraction: number) => void): Promise<void> {
+export function sendPrint(draft: PrintDraft, body: Blob, onProgress: (fraction: number) => void, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     const request = new XMLHttpRequest();
     const params = new URLSearchParams({ filename: draft.file.name, name: draft.name, printer_ids: draft.printerIds.join(",") });
     for (const [heater, target] of Object.entries(draft.temperatures)) params.set(heater, String(target));
@@ -174,6 +181,8 @@ export function sendPrint(draft: PrintDraft, body: Blob, onProgress: (fraction: 
     request.upload.onprogress = (event) => event.lengthComputable && onProgress(event.loaded / event.total);
     request.onload = () => (request.status < 400 ? resolve() : reject(new Error(errorDetail(request.status, request.responseText))));
     request.onerror = () => reject(new Error("the upload did not reach the hub"));
+    request.onabort = () => reject(signal.reason);
+    signal.addEventListener("abort", () => request.abort(), { once: true });
     request.send(body);
   });
 }

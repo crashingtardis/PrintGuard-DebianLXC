@@ -16,7 +16,7 @@ export interface PluginTarget {
 export interface HostHandlers {
   onView(id: string, tree: PluginNode | null, targets: Record<string, PluginNode | null>): void;
   onEffects(id: string, effects: PluginEffect[]): void;
-  onStore(id: string, store: Record<string, unknown>): void;
+  onStore(id: string, changes: StoreChanges): void;
   onFailure(id: string, reason: string): void;
 }
 
@@ -43,6 +43,7 @@ export function projectEvent(
   const fields = events[name];
   const needed = eventPermissions[name];
   if (!fields || (needed !== undefined && !granted.includes(needed))) return null;
+  if (name === "error" && event.req_id != null) return null;
   if (name === "state") return { event: name, ...projectState(event as unknown as EngineState, granted, permissions) };
   return { event: name, ...Object.fromEntries(fields.filter((field) => field in event).map((field) => [field, event[field]])) };
 }
@@ -88,13 +89,16 @@ export function outboundLink(id: string, action: string, request: Record<string,
   };
 }
 
+export const repositoryFiles = (source: { repo: string; ref: string }) =>
+  `https://raw.githubusercontent.com/${source.repo}/${source.ref}/`;
+
 export function pluginFile(
   source: { repo?: string; path?: string; ref?: string },
   file: string | undefined,
 ): string | null {
   if (!source.repo || !source.ref || !file) return null;
   const prefix = source.path ? `${source.path}/` : "";
-  return `https://raw.githubusercontent.com/${source.repo}/${source.ref}/${prefix}${file}`;
+  return `${repositoryFiles({ repo: source.repo, ref: source.ref })}${prefix}${file}`;
 }
 
 export function runsHere(platforms: string[] | undefined, host: string): boolean {
@@ -111,16 +115,18 @@ export function sandboxFrame(
   title: string,
   receive: (data: any) => void,
   fail: (reason: string) => void,
-): { frame: HTMLIFrameElement; port: MessagePort; started: Promise<void> } {
+): { frame: HTMLIFrameElement; port: MessagePort; started: Promise<void>; stop: () => void } {
   const frame = document.createElement("iframe");
   const { port1, port2 } = new MessageChannel();
   frame.src = url;
   frame.sandbox.add("allow-scripts");
   frame.allow = "";
+  frame.referrerPolicy = "no-referrer";
   frame.title = title;
   port1.onmessage = (message) => receive(message.data);
+  let timer = 0;
   const started = new Promise<void>((resolve) => {
-    const timer = window.setTimeout(() => fail("sandbox did not start"), BOOT_TIMEOUT_MS);
+    timer = window.setTimeout(() => fail("sandbox did not start"), BOOT_TIMEOUT_MS);
     let loaded = false;
     frame.addEventListener("load", () => {
       if (loaded) return fail("sandbox navigated away");
@@ -130,13 +136,28 @@ export function sandboxFrame(
       resolve();
     });
   });
-  return { frame, port: port1, started };
+  return { frame, port: port1, started, stop: () => clearTimeout(timer) };
+}
+
+export interface StoreChanges {
+  written: Record<string, unknown>;
+  removed: string[];
+}
+
+export function storeChanges(before: Record<string, unknown>, after: Record<string, unknown>): StoreChanges {
+  return {
+    written: Object.fromEntries(Object.entries(after).filter(([key, value]) => JSON.stringify(before[key]) !== JSON.stringify(value))),
+    removed: Object.keys(before).filter((key) => !(key in after)),
+  };
 }
 
 export class PluginHost {
   readonly id: string;
+  private store: Record<string, unknown>;
+  private lastUpdate = "";
   private frame: HTMLIFrameElement;
   private port: MessagePort;
+  private stopBoot: () => void;
   private pending = new Map<number, { resolve: (value: any) => void; reject: (reason: Error) => void; timer: number }>();
   private booted: Promise<void>;
   private dead = false;
@@ -148,9 +169,11 @@ export class PluginHost {
     private handlers: HostHandlers,
   ) {
     this.id = record.id;
+    this.store = record.config;
     const sandbox = sandboxFrame(SANDBOX_URL, `${record.manifest.name} sandbox`, this.receive, (reason) => this.fail(reason));
     this.frame = sandbox.frame;
     this.port = sandbox.port;
+    this.stopBoot = sandbox.stop;
     this.frame.hidden = true;
     this.frame.style.display = "none";
     document.body.appendChild(this.frame);
@@ -190,14 +213,20 @@ export class PluginHost {
         );
         this.handlers.onView(this.id, normalise(result.tree), targets);
       }
-      this.handlers.onStore(this.id, result.store ?? {});
+      const held = (payload.store as Record<string, unknown> | undefined) ?? this.store;
+      this.store = result.store ?? {};
+      this.handlers.onStore(this.id, storeChanges(held, this.store));
       this.handlers.onEffects(this.id, (result.effects ?? []).slice(0, MAX_EFFECTS));
     } catch (err) {
       this.fail(err instanceof Error ? err.message : String(err));
     }
   }
 
-  update(state: Record<string, unknown>, targets: PluginTarget[], store?: Record<string, unknown>): Promise<void> {
+  update(state: Record<string, unknown>, targets: PluginTarget[], saved?: Record<string, unknown>): Promise<void> {
+    const store = saved && JSON.stringify(saved) !== JSON.stringify(this.store) ? saved : undefined;
+    const update = JSON.stringify({ state, targets, store });
+    if (update === this.lastUpdate) return Promise.resolve();
+    this.lastUpdate = update;
     return this.call({ t: "state", state, targets, store });
   }
 
@@ -218,6 +247,7 @@ export class PluginHost {
 
   close(): void {
     this.dead = true;
+    this.stopBoot();
     this.port.close();
     this.frame.remove();
     for (const call of this.pending.values()) clearTimeout(call.timer);
@@ -228,14 +258,38 @@ export class PluginHost {
 const CONTAINERS = ["row", "col"];
 const LEAVES = ["text", "chip", "camera", "image", "float", "button", "select", "input", "toggle"];
 const MAX_NODES = 400;
+const MAX_IMAGE_CHARS = 3 * 1024 * 1024;
+const IMAGE_URL = /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
 
-export function normalise(raw: unknown, budget = { left: MAX_NODES }): PluginNode | null {
+export const BUTTON_ICONS = ["play", "pause", "stop", "previous", "next", "refresh"] as const;
+
+export function imageUrl(raw: unknown): string | null {
+  const image = String(raw ?? "");
+  return image.length <= MAX_IMAGE_CHARS && IMAGE_URL.test(image) ? image : null;
+}
+
+function itemImage(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw) return undefined;
+  return raw.startsWith("data:") ? (imageUrl(raw) ?? undefined) : raw.slice(0, 120);
+}
+
+function children(raw: unknown, budget: { left: number }): PluginNode[] {
+  return (Array.isArray(raw) ? raw : []).map((child) => normalise(child, budget, false)).filter(Boolean) as PluginNode[];
+}
+
+export function normalise(raw: unknown, budget = { left: MAX_NODES }, root = true): PluginNode | null {
   if (!raw || typeof raw !== "object" || budget.left-- <= 0) return null;
   const node = raw as Record<string, unknown>;
   const type = String(node.type ?? "");
-  if (CONTAINERS.includes(type)) {
-    const children = Array.isArray(node.children) ? node.children : [];
-    return { type, children: children.map((child) => normalise(child, budget)).filter(Boolean) as PluginNode[] } as PluginNode;
+  if (CONTAINERS.includes(type)) return { type, children: children(node.children, budget) };
+  if (type === "item" && root) {
+    return {
+      type,
+      title: String(node.title ?? "").slice(0, 120),
+      description: node.description === undefined ? undefined : String(node.description).slice(0, 200),
+      image: itemImage(node.image),
+      actions: children(node.actions, budget),
+    };
   }
   if (!LEAVES.includes(type)) return null;
   return {
@@ -250,6 +304,8 @@ export function normalise(raw: unknown, budget = { left: MAX_NODES }): PluginNod
     kind: node.kind === "number" ? "number" : undefined,
     placeholder: node.placeholder === undefined ? undefined : String(node.placeholder).slice(0, 60),
     on: node.on === true,
+    icon: BUTTON_ICONS.find((icon) => icon === node.icon),
+    disabled: node.disabled === true,
     action: node.action === undefined ? undefined : String(node.action).slice(0, 60),
     arg: node.arg,
     options: Array.isArray(node.options)
