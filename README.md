@@ -80,7 +80,7 @@ docker run -d --name printguard --restart unless-stopped \
 ### Single-script Proxmox Debian 13 LXC Install (Run in Proxmox VE Shell)
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/crashingtardis/PrintGuard-DebianLXC/main/create-printguard-debian13-lxc.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/crashingtardis/PrintGuard-DebianLXC/refs/heads/main/proxmox/debian/create-printguard-debian13-lxc.sh)"
 ```
 
 Once it's up, open `http://<host>:8000` in your browser.
