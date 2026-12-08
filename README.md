@@ -77,7 +77,7 @@ docker run -d --name printguard --restart unless-stopped \
   ghcr.io/oliverbravery/printguard
 ```
 
-### Single-script Proxmox Debian 13 LXC Install
+### Single-script Proxmox Debian 13 LXC Install (Run in Proxmox VE Shell)
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/crashingtardis/PrintGuard-DebianLXC/main/create-printguard-debian13-lxc.sh)"
