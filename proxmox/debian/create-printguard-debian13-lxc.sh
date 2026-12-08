@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Create PrintGuard LXC Container on Proxmox VE Host (Debian 13 Trixie)
-# Run this script directly on the Proxmox VE host (e.g. via SSH or PVE shell).
+# Single-command Proxmox-host script (can be run via bash -c "$(curl -fsSL ...)")
 #
 # OS: Debian 13 (trixie)
 # Optional: Intel iGPU sharing (/dev/dri/renderD128)
+# Auto-installs PrintGuard + updater inside the new CT from your Git repo.
 # ==============================================================================
 
 set -euo pipefail
@@ -74,6 +75,16 @@ else
     NET_CONFIG="name=eth0,bridge=${CT_BRIDGE},ip=${CT_IP},gw=${CT_GW},firewall=0"
 fi
 
+# Raw Git repo base URL for fetching install/update scripts inside the CT
+DEFAULT_REPO_BASE="${REPO_RAW_BASE:-}"
+echo ""
+log_info "To auto-install PrintGuard inside the new CT, enter the raw base URL of your Git repo"
+log_info "where install-printguard-debian13-lxc.sh & update-printguard-debian13.sh are hosted"
+log_info "(e.g. https://raw.githubusercontent.com/<user>/<repo>/main), or leave blank to skip:"
+read -r -p "Raw Git repo base URL [${DEFAULT_REPO_BASE}]: " REPO_RAW_BASE
+REPO_RAW_BASE="${REPO_RAW_BASE:-$DEFAULT_REPO_BASE}"
+REPO_RAW_BASE="${REPO_RAW_BASE%/}"
+
 # Locate or download Debian 13 (trixie) template
 TEMPLATE_NAME=$(pveam list local 2>/dev/null | grep -oE 'debian-13-standard_[^[:space:]]+\.tar\.zst' | sort -V | tail -n1 || true)
 
@@ -126,25 +137,70 @@ sleep 5
 
 # Wait for network
 log_info "Waiting for network connectivity inside container..."
+NET_READY=0
 for i in {1..15}; do
     if pct exec "${CT_ID}" -- ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then
         log_ok "Network is online inside CT ${CT_ID}."
+        NET_READY=1
         break
     fi
     sleep 2
 done
 
-echo ""
-echo -e "${GREEN}====================================================${NC}"
-echo -e "${GREEN}Container ${CT_ID} created and started successfully!${NC}"
-echo -e "${GREEN}IP: ${CT_IP%/*}${NC}"
-echo ""
-echo -e "Next steps to install PrintGuard inside CT ${CT_ID}:"
-echo -e "1) Push the Debian 13 installer script into the container:"
-echo -e "   ${BLUE}pct push ${CT_ID} install-printguard-debian13-lxc.sh /root/install-printguard-debian13-lxc.sh${NC}"
-echo -e "2) Enter the container and run it:"
-echo -e "   ${BLUE}pct enter ${CT_ID}${NC}"
-echo -e "   ${BLUE}chmod +x /root/install-printguard-debian13-lxc.sh && /root/install-printguard-debian13-lxc.sh${NC}"
-echo -e "3) Start the service:"
-echo -e "   ${BLUE}systemctl start printguard${NC}"
-echo -e "${GREEN}====================================================${NC}"
+if [ "$NET_READY" -ne 1 ]; then
+    log_warn "Network check timed out inside CT ${CT_ID}. Continuing anyway..."
+fi
+
+# Auto-fetch and run PrintGuard installer inside the new container
+if [ -n "${REPO_RAW_BASE}" ]; then
+    log_info "Ensuring curl is installed inside CT ${CT_ID}..."
+    pct exec "${CT_ID}" -- bash -c "command -v curl >/dev/null 2>&1 || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates)"
+
+    AUTH_HEADER=""
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        AUTH_HEADER="-H 'Authorization: token ${GITHUB_TOKEN}'"
+    fi
+
+    log_info "Fetching PrintGuard scripts from ${REPO_RAW_BASE} into CT ${CT_ID}..."
+    pct exec "${CT_ID}" -- bash -c "set -euo pipefail
+        curl -fsSL ${AUTH_HEADER} '${REPO_RAW_BASE}/install-printguard-debian13-lxc.sh' -o /root/install-printguard-debian13-lxc.sh
+        curl -fsSL ${AUTH_HEADER} '${REPO_RAW_BASE}/update-printguard-debian13.sh' -o /root/update-printguard-debian13.sh
+        chmod +x /root/install-printguard-debian13-lxc.sh /root/update-printguard-debian13.sh
+    "
+    log_ok "Scripts downloaded to /root/ inside CT ${CT_ID}."
+
+    log_info "Running PrintGuard installer inside CT ${CT_ID} (this may take a few minutes)..."
+    pct exec "${CT_ID}" -- /root/install-printguard-debian13-lxc.sh
+
+    log_info "Starting printguard.service inside CT ${CT_ID}..."
+    pct exec "${CT_ID}" -- systemctl start printguard
+    sleep 3
+    pct exec "${CT_ID}" -- systemctl is-active --quiet printguard && log_ok "printguard.service is active!" || log_warn "printguard.service did not report active; check 'pct exec ${CT_ID} -- journalctl -u printguard -n 30'."
+
+    CT_DISPLAY_IP="${CT_IP%/*}"
+    if [ "${CT_IP,,}" = "dhcp" ]; then
+        CT_DISPLAY_IP=$(pct exec "${CT_ID}" -- hostname -I | awk '{print $1}')
+    fi
+
+    echo ""
+    echo -e "${GREEN}====================================================${NC}"
+    echo -e "${GREEN}PrintGuard LXC (CT ${CT_ID}) is installed and running!${NC}"
+    echo -e "${GREEN}Dashboard URL: http://${CT_DISPLAY_IP}:8000${NC}"
+    echo -e "To update later: ${BLUE}pct exec ${CT_ID} -- /root/update-printguard-debian13.sh${NC}"
+    echo -e "${GREEN}====================================================${NC}"
+else
+    echo ""
+    echo -e "${GREEN}====================================================${NC}"
+    echo -e "${GREEN}Container ${CT_ID} created and started successfully!${NC}"
+    echo -e "${GREEN}IP: ${CT_IP%/*}${NC}"
+    echo ""
+    echo -e "Next steps to install PrintGuard inside CT ${CT_ID}:"
+    echo -e "1) Push the Debian 13 installer & updater into the container:"
+    echo -e "   ${BLUE}pct push ${CT_ID} install-printguard-debian13-lxc.sh /root/install-printguard-debian13-lxc.sh${NC}"
+    echo -e "   ${BLUE}pct push ${CT_ID} update-printguard-debian13.sh /root/update-printguard-debian13.sh${NC}"
+    echo -e "2) Enter the container and run the installer:"
+    echo -e "   ${BLUE}pct enter ${CT_ID}${NC}"
+    echo -e "   ${BLUE}chmod +x /root/install-printguard-debian13-lxc.sh /root/update-printguard-debian13.sh${NC}"
+    echo -e "   ${BLUE}/root/install-printguard-debian13-lxc.sh && systemctl start printguard${NC}"
+    echo -e "${GREEN}====================================================${NC}"
+fi

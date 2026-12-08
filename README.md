@@ -21,7 +21,7 @@ There is no cloud account, no subscription and no paywall. Everything runs on yo
 The detection models are my own. PrintGuard 3.0 ships with three options, and Settings charts them side by side against Obico's Spaghetti Detective (the only other open model). Tested on 1,534 curated frames from 30 PrintGuard hubs that none of the models had ever seen before:
 
 | | Standard | Light | Legacy | Spaghetti Detective |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | Failed prints caught | 10 of 20 | 10 of 20 | 1 of 20 | 3 of 20 |
 | Good prints alarmed | 1 of 70 | 0 of 70 | 1 of 70 | 0 of 70 |
 | Size | 12.9 MB | 9.5 MB | 4.8 MB | 193 MB |
@@ -34,7 +34,7 @@ The detection models are my own. PrintGuard 3.0 ships with three options, and Se
 ## What it does
 
 | | |
-|---|---|
+| --- | --- |
 | Detect | Runs locally on your CPU, GPU or NPU and shares one model fairly across as many cameras as your hardware can keep up with. Automatically goes on standby when a linked printer is idle |
 | Act | Pauses or cancels failing prints through OctoPrint, Klipper, Creality, Elegoo, FlashForge, Prusa, Bambu Lab or Ultimaker |
 | Alert | Sends snapshot alerts over ntfy, Pushover, Telegram, Discord or desktop notifications, and warns you if a camera drops out, a feed freezes or a printer stops responding |
@@ -77,10 +77,16 @@ docker run -d --name printguard --restart unless-stopped \
   ghcr.io/oliverbravery/printguard
 ```
 
+### Single-script Proxmox Debian 13 LXC Install
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/crashingtardis/PrintGuard-DebianLXC/main/create-printguard-debian13-lxc.sh)"
+```
+
 Once it's up, open `http://<host>:8000` in your browser.
 
 | Platform | How |
-|---|---|
+| --- | --- |
 | Unraid | Search for **PrintGuard** in Community Applications (or import the [template](templates/printguard.xml)) and install straight from the UI |
 | Docker Compose | `curl -fsSLO https://raw.githubusercontent.com/oliverbravery/PrintGuard/main/docker-compose.yaml && docker compose up -d` |
 | Anything else | Use the `docker run` command above. Multi-arch images are built for `amd64` and `arm64`, including Raspberry Pi 4 and 5 |
@@ -104,7 +110,7 @@ A short walkthrough opens the first time you visit the dashboard, and a setup ch
 Add your printer once and link it to a monitor. If your printer server exposes a webcam, PrintGuard automatically picks it up and registers it as a camera for you.
 
 | | Supported |
-|---|---|
+| --- | --- |
 | Print services | OctoPrint, Klipper (Moonraker), Creality, Elegoo, FlashForge, Prusa (PrusaLink), Bambu Lab, Ultimaker |
 | Cameras | Printer webcams, USB webcams plugged into the hub, RTSP, RTMP, HTTP/MJPEG, WHEP and your phone or laptop camera |
 | Alerts | ntfy, Pushover, Telegram, Discord and native desktop notifications (in the desktop app) |
@@ -201,7 +207,7 @@ If you hit a bug, click the bug icon in the top bar to send me an anonymous repo
 ## Documentation
 
 | Page | Covers |
-|---|---|
+| --- | --- |
 | [Printers](docs/printers.md) | Connecting each printer service, sending prints, temperatures and preheating |
 | [Cameras](docs/cameras.md) | Printer webcams, stream URLs, USB cameras and streaming from a browser |
 | [Monitoring](docs/monitoring.md) | Thresholds, defect actions, cropping cameras and reading risk history |
