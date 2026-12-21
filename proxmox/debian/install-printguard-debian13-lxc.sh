@@ -79,7 +79,7 @@ log_ok "uv $(uv --version) ready."
 # 5. Clone or update PrintGuard repository
 INSTALL_DIR="/opt/printguard"
 DATA_DIR="/var/lib/printguard"
-REPO_URL="https://github.com/oliverbravery/PrintGuard.git"
+REPO_URL="https://github.com/crashingtardis/PrintGuard-DebianLXC.git"
 
 mkdir -p "${DATA_DIR}/recordings" "${DATA_DIR}/snapshots"
 chmod 750 "${DATA_DIR}"
@@ -110,7 +110,9 @@ log_ok "MediaMTX v${MEDIAMTX_VERSION} ready at /usr/local/bin/mediamtx."
 
 # 7. Sync Python environment and dependencies via uv
 log_info "Installing Python and syncing PrintGuard dependencies..."
-UV_LINK_MODE=copy uv sync --locked --no-dev --compile-bytecode
+# onnxruntime-ep-openvino aborts (heap corruption) at registration on some hosts; ONNX Runtime falls back to CPU without it.
+UV_LINK_MODE=copy uv sync --locked --no-dev --no-install-package onnxruntime-ep-openvino --compile-bytecode
+uv pip uninstall --python "${INSTALL_DIR}/.venv/bin/python" onnxruntime-ep-openvino >/dev/null 2>&1 || true
 log_ok "Python environment ready at ${INSTALL_DIR}/.venv."
 
 # 8. Build Web Dashboard
@@ -146,6 +148,8 @@ cat <<'EOF' > /etc/systemd/system/printguard.service
 [Unit]
 Description=PrintGuard 3D Printer Watchdog
 After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple

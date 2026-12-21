@@ -45,7 +45,9 @@ echo ">>>     HEAD now: $(git rev-parse --short HEAD), version: ${VERSION_AFTER:
 
 # 3. Sync Python & locked dependencies via uv
 echo ">>> [3/6] Syncing Python and locked dependencies via uv..."
-UV_LINK_MODE=copy uv sync --locked --no-dev --compile-bytecode
+# onnxruntime-ep-openvino aborts (heap corruption) at registration on some hosts; ONNX Runtime falls back to CPU without it.
+UV_LINK_MODE=copy uv sync --locked --no-dev --no-install-package onnxruntime-ep-openvino --compile-bytecode
+uv pip uninstall --python "${INSTALL_DIR}/.venv/bin/python" onnxruntime-ep-openvino >/dev/null 2>&1 || true
 
 # 4. Build web frontend
 echo ">>> [4/6] Building web frontend..."
