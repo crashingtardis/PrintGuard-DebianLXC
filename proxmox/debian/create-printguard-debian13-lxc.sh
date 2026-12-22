@@ -125,6 +125,34 @@ if [ "$NET_READY" -ne 1 ]; then
     log_warn "Network check timed out inside CT ${CT_ID}; continuing..."
 fi
 
+# Console login banner and root auto-login on the Proxmox console tab.
+# Set CONSOLE_AUTOLOGIN=0 to keep the console password prompt.
+log_info "Configuring console banner in CT ${CT_ID}..."
+pct exec "${CT_ID}" -- tee /etc/profile.d/00_lxc-details.sh >/dev/null <<'BANNER_EOF'
+YW=$'\e[33m'; GN=$'\e[1;92m'; BD=$'\e[1m'; CL=$'\e[0m'
+echo
+echo -e "${BD}${YW}$(hostname) LXC Container${CL}"
+echo -e "  🌐${YW} Provided by: ${GN}crashingtardis | GitHub: https://github.com/crashingtardis/PrintGuard-DebianLXC${CL}"
+echo
+echo -e "  🖥️${YW} OS: ${GN}$(grep '^PRETTY_NAME' /etc/os-release | cut -d= -f2 | tr -d '"')${CL}"
+echo -e "  🏠${YW} Hostname: ${GN}$(hostname)${CL}"
+echo -e "  💡${YW} IP Address: ${GN}$(hostname -I | awk '{print $1}')${CL}"
+echo
+BANNER_EOF
+pct exec "${CT_ID}" -- bash -c ': > /etc/motd; chmod +x /etc/profile.d/00_lxc-details.sh; chmod -x /etc/update-motd.d/* 2>/dev/null || true'
+
+if [ "${CONSOLE_AUTOLOGIN:-1}" = "1" ]; then
+    log_info "Enabling root auto-login on the Proxmox console for CT ${CT_ID}..."
+    pct exec "${CT_ID}" -- mkdir -p /etc/systemd/system/container-getty@1.service.d
+    pct exec "${CT_ID}" -- tee /etc/systemd/system/container-getty@1.service.d/override.conf >/dev/null <<'GETTY_EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear --keep-baud tty%I 115200,38400,9600 $TERM
+GETTY_EOF
+    pct exec "${CT_ID}" -- systemctl daemon-reload
+    pct exec "${CT_ID}" -- systemctl restart container-getty@1.service || log_warn "Could not restart console getty; auto-login applies after the next CT reboot."
+fi
+
 # Write embedded installer directly into CT
 log_info "Writing embedded installer & updater into CT ${CT_ID}..."
 pct exec "${CT_ID}" -- tee /root/install-printguard-debian13-lxc.sh >/dev/null <<'INSTALLER_EOF'
